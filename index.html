@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#101114" />
+    <meta name="description" content="Conte seus golpes de boxe com a câmera, direto no navegador." />
+    <title>Boxkinect — treino de boxe</title>
+    <link rel="stylesheet" href="./styles.css" />
+    <script type="module" src="./src/app.js"></script>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <a class="brand" href="#" aria-label="Boxkinect início"><span class="brand-mark">B</span>boxkinect</a>
+        <span class="live-badge"><span class="live-dot"></span> VISÃO LOCAL</span>
+      </header>
+
+      <section class="intro" aria-labelledby="page-title">
+        <div>
+          <p class="eyebrow">SEU TREINO, EM TEMPO REAL</p>
+          <h1 id="page-title">Entre no <span>ritmo.</span></h1>
+          <p class="subtitle">A câmera acompanha seus braços e conta seus golpes.</p>
+        </div>
+        <label class="stance-control" for="stance">
+          <span>Sua base</span>
+          <select id="stance">
+            <option value="orthodox">Ortodoxa · esquerda à frente</option>
+            <option value="southpaw">Canhota · direita à frente</option>
+          </select>
+        </label>
+      </section>
+
+      <section class="training-grid" aria-label="Painel de treino">
+        <div class="camera-panel">
+          <div class="camera-frame" id="camera-frame">
+            <video id="camera" playsinline muted aria-label="Prévia da câmera"></video>
+            <canvas id="overlay" aria-hidden="true"></canvas>
+            <div class="camera-placeholder" id="placeholder">
+              <div class="camera-icon" aria-hidden="true">⌁</div>
+              <strong>Seu espaço de treino</strong>
+              <span>Enquadre o corpo inteiro, com boa iluminação.</span>
+            </div>
+            <div class="camera-label"><span class="live-dot"></span><span id="camera-label">CÂMERA DESLIGADA</span></div>
+            <div class="last-punch" id="last-punch" aria-live="polite" hidden>
+              <span class="punch-flash">✦</span><span><small>GOLPE DETECTADO</small><strong id="last-punch-name">JAB</strong></span>
+            </div>
+          </div>
+          <div class="camera-controls">
+            <button class="primary-button" id="start-button" type="button"><span aria-hidden="true">▶</span> Iniciar treino</button>
+            <button class="stop-button" id="stop-button" type="button" disabled>Encerrar</button>
+            <span class="session-time" id="session-time">00:00</span>
+          </div>
+          <p class="status-message" id="status" role="status">Pronto quando você estiver. A câmera só funciona após sua permissão.</p>
+        </div>
+
+        <aside class="stats-panel" aria-label="Contagem de golpes">
+          <div class="stats-heading"><div><p class="eyebrow">SESSÃO ATUAL</p><h2>Seus golpes</h2></div><button class="reset-button" id="reset-button" type="button" aria-label="Zerar contagem">↺</button></div>
+          <div class="total-card"><span>TOTAL DE GOLPES</span><strong id="total-count">0</strong><span class="total-caption">movimente-se para começar</span></div>
+          <div class="punch-list">
+            <div class="punch-row"><span class="punch-icon jab-icon">01</span><span class="punch-label">Jab<small>Mão da frente</small></span><strong id="jab-count">0</strong></div>
+            <div class="punch-row"><span class="punch-icon cross-icon">02</span><span class="punch-label">Direto<small>Mão de trás</small></span><strong id="cross-count">0</strong></div>
+            <div class="punch-row"><span class="punch-icon hook-icon">03</span><span class="punch-label">Gancho<small>Movimento curvo</small></span><strong id="hook-count">0</strong></div>
+          </div>
+          <div class="privacy-note"><span aria-hidden="true">◉</span><p><strong>Sua imagem fica no dispositivo.</strong><br />O vídeo não é gravado nem enviado pelo Boxkinect.</p></div>
+        </aside>
+      </section>
+
+      <footer class="disclaimer"><span>ℹ</span><p>Detecção experimental por câmera 2D. Os golpes podem ser identificados incorretamente; use como contador aproximado, não como avaliação técnica.</p></footer>
+    </main>
+  </body>
+</html>
