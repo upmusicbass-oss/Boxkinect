@@ -1,0 +1,121 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createPunchDetector } from '../src/punch-detector.mjs';
+
+const shoulderWidth = 0.2;
+const guard = {
+  leftElbow: { x: 0.32, y: 0.3 },
+  leftWrist: { x: 0.34, y: 0.4 },
+  rightElbow: { x: 0.68, y: 0.3 },
+  rightWrist: { x: 0.66, y: 0.4 },
+};
+const extended = {
+  leftElbow: { x: 0.27, y: 0.3 },
+  leftWrist: { x: 0.16, y: 0.3 },
+  rightElbow: guard.rightElbow,
+  rightWrist: guard.rightWrist,
+};
+const hooked = {
+  leftElbow: { x: 0.32, y: 0.34 },
+  leftWrist: { x: 0.3, y: 0.3 },
+  rightElbow: guard.rightElbow,
+  rightWrist: guard.rightWrist,
+};
+
+function landmarks(arms) {
+  const points = Array.from({ length: 33 }, () => ({ x: 0, y: 0, visibility: 0 }));
+  points[11] = { x: 0.4, y: 0.3, visibility: 1 };
+  points[12] = { x: 0.6, y: 0.3, visibility: 1 };
+  for (const [index, key] of [[13, 'leftElbow'], [15, 'leftWrist'], [14, 'rightElbow'], [16, 'rightWrist']]) {
+    points[index] = { ...arms[key], visibility: 1 };
+  }
+  return points;
+}
+
+function run(detector, arms, timestamp) {
+  return detector.update(landmarks(arms), shoulderWidth, timestamp, 'orthodox');
+}
+
+function interpolate(from, to, progress) {
+  return Object.fromEntries(Object.keys(from).map((key) => [key, {
+    x: from[key].x + (to[key].x - from[key].x) * progress,
+    y: from[key].y + (to[key].y - from[key].y) * progress,
+  }]));
+}
+
+test('standing still in guard does not count pose jitter as punches', () => {
+  const detector = createPunchDetector();
+  for (let frame = 0; frame < 100; frame += 1) {
+    const noise = frame % 2 === 0 ? 0.002 : -0.002;
+    const still = {
+      ...guard,
+      leftWrist: { x: guard.leftWrist.x + noise, y: guard.leftWrist.y - noise },
+      rightWrist: { x: guard.rightWrist.x - noise, y: guard.rightWrist.y + noise },
+    };
+    assert.deepEqual(run(detector, still, frame * 33), []);
+  }
+});
+
+test('a punch is counted once until the arm returns to guard', () => {
+  const detector = createPunchDetector();
+  let timestamp = 0;
+  for (let frame = 0; frame < 10; frame += 1) {
+    assert.deepEqual(run(detector, guard, timestamp), []);
+    timestamp += 33;
+  }
+
+  let punches = [];
+  for (let frame = 1; frame <= 12; frame += 1) {
+    punches = punches.concat(run(detector, interpolate(guard, extended, frame / 12), timestamp));
+    timestamp += 33;
+  }
+  assert.deepEqual(punches, ['jab']);
+
+  for (let frame = 0; frame < 100; frame += 1) {
+    assert.deepEqual(run(detector, extended, timestamp), []);
+    timestamp += 33;
+  }
+
+  for (let frame = 1; frame <= 12; frame += 1) {
+    assert.deepEqual(run(detector, interpolate(extended, guard, frame / 12), timestamp), []);
+    timestamp += 33;
+  }
+  for (let frame = 0; frame < 5; frame += 1) {
+    assert.deepEqual(run(detector, guard, timestamp), []);
+    timestamp += 33;
+  }
+
+  punches = [];
+  for (let frame = 1; frame <= 12; frame += 1) {
+    punches = punches.concat(run(detector, interpolate(guard, extended, frame / 12), timestamp));
+    timestamp += 33;
+  }
+  assert.deepEqual(punches, ['jab']);
+});
+
+test('starting in a stationary extended pose does not count anything', () => {
+  const detector = createPunchDetector();
+  for (let frame = 0; frame < 100; frame += 1) {
+    assert.deepEqual(run(detector, extended, frame * 33), []);
+  }
+});
+
+test('a bent-arm lateral punch is classified as a hook', () => {
+  const detector = createPunchDetector();
+  let timestamp = 0;
+  for (let frame = 0; frame < 10; frame += 1) {
+    run(detector, guard, timestamp);
+    timestamp += 33;
+  }
+
+  const punches = [];
+  for (let frame = 1; frame <= 12; frame += 1) {
+    punches.push(...run(detector, interpolate(guard, hooked, frame / 12), timestamp));
+    timestamp += 33;
+  }
+  for (let frame = 0; frame < 8; frame += 1) {
+    punches.push(...run(detector, hooked, timestamp));
+    timestamp += 33;
+  }
+  assert.deepEqual(punches, ['hook']);
+});

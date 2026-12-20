@@ -15,12 +15,20 @@ Depois acesse `http://localhost:8000` e permita o acesso à câmera. O aplicativ
 ## MVP
 
 - Identifica pose corporal pela câmera e desenha o esqueleto sobre a imagem.
-- Conta jab, direto e gancho com heurísticas baseadas no movimento dos braços; escolha a base (ortodoxa/canhota) para separar mão da frente e de trás.
+- Conta jab, direto e gancho com detecção suavizada e fases de guarda, golpe e retorno; escolha a base (ortodoxa/canhota) para separar mão da frente e de trás.
 - Mostra contagem por golpe e duração da sessão.
 - O vídeo é processado localmente no navegador e não é gravado nem enviado pelo app.
+
+Para contar, comece em guarda, execute o golpe e recolha o braço antes da próxima repetição. A detecção filtra pequenos tremores e não reconta um braço que continua estendido.
 
 A classificação é aproximada: uma câmera RGB 2D pode confundir golpes, especialmente com oclusões, pouca luz, enquadramento incompleto ou câmera em ângulo. O app não substitui orientação de um treinador e não avalia segurança ou qualidade técnica. Use espaço livre e não golpeie objetos ou pessoas.
 
 ## Compatibilidade
 
 Navegador moderno com suporte a câmera e WebAssembly. Acesso à câmera requer uma origem segura (`localhost` ou HTTPS). O modelo e a biblioteca ficam em `vendor/mediapipe`.
+
+## Testes
+
+```bash
+node --test tests/punch-detector.test.mjs
+```

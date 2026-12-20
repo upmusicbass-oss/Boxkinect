@@ -1,8 +1,9 @@
+import { createPunchDetector } from './punch-detector.mjs';
+
 const MODEL_URL = './vendor/mediapipe/pose_landmarker_lite.task';
 const WASM_URL = './vendor/mediapipe/wasm';
 const VISION_MODULE_URL = '../vendor/mediapipe/vision_bundle.mjs';
 const LANDMARKS = { leftShoulder: 11, rightShoulder: 12, leftElbow: 13, rightElbow: 14, leftWrist: 15, rightWrist: 16 };
-const PUNCH_COOLDOWN_MS = 480;
 
 const elements = {
   video: document.querySelector('#camera'),
@@ -25,7 +26,7 @@ const elements = {
 
 const context = elements.canvas.getContext('2d');
 const counts = { jab: 0, cross: 0, hook: 0 };
-const armState = { left: { reach: null, wrist: null, lastPunch: 0 }, right: { reach: null, wrist: null, lastPunch: 0 } };
+const punchDetector = createPunchDetector();
 let landmarkerPromise;
 let landmarker;
 let stream;
@@ -42,18 +43,6 @@ function setStatus(message, isError = false) {
 function point(landmarks, index) {
   const landmark = landmarks[index];
   return landmark && (landmark.visibility ?? 1) >= 0.45 ? landmark : null;
-}
-
-function distance(a, b) {
-  return Math.hypot(a.x - b.x, a.y - b.y);
-}
-
-function elbowAngle(shoulder, elbow, wrist) {
-  const a = Math.atan2(shoulder.y - elbow.y, shoulder.x - elbow.x);
-  const b = Math.atan2(wrist.y - elbow.y, wrist.x - elbow.x);
-  let degrees = Math.abs((a - b) * 180 / Math.PI);
-  if (degrees > 180) degrees = 360 - degrees;
-  return degrees;
 }
 
 function drawPose(landmarks) {
@@ -94,42 +83,6 @@ function recordPunch(kind) {
   elements.lastPunch.hidden = false;
   clearTimeout(punchFlashTimeout);
   punchFlashTimeout = setTimeout(() => { elements.lastPunch.hidden = true; }, 1050);
-}
-
-function classifyArms(landmarks, shoulderWidth, now) {
-  if (!shoulderWidth) return;
-  for (const side of ['left', 'right']) {
-    const shoulder = point(landmarks, LANDMARKS[`${side}Shoulder`]);
-    const elbow = point(landmarks, LANDMARKS[`${side}Elbow`]);
-    const wrist = point(landmarks, LANDMARKS[`${side}Wrist`]);
-    const state = armState[side];
-    if (!shoulder || !elbow || !wrist) {
-      state.reach = null;
-      state.wrist = null;
-      continue;
-    }
-
-    const reach = distance(shoulder, wrist) / shoulderWidth;
-    const horizontalTravel = state.wrist ? Math.abs(wrist.x - state.wrist.x) / shoulderWidth : 0;
-    const extension = state.reach === null ? 0 : reach - state.reach;
-    const angle = elbowAngle(shoulder, elbow, wrist);
-    const coolingDown = now - state.lastPunch < PUNCH_COOLDOWN_MS;
-    if (!coolingDown && reach > 0.62 && extension > 0.055) {
-      let kind = null;
-      if (angle >= 148) {
-        const leadSide = elements.stance.value === 'orthodox' ? 'left' : 'right';
-        kind = side === leadSide ? 'jab' : 'cross';
-      } else if (angle >= 72 && angle <= 147 && horizontalTravel > 0.025) {
-        kind = 'hook';
-      }
-      if (kind) {
-        recordPunch(kind);
-        state.lastPunch = now;
-      }
-    }
-    state.reach = reach;
-    state.wrist = wrist;
-  }
 }
 
 async function createLandmarker(delegate) {
@@ -174,10 +127,13 @@ function renderFrame() {
         drawPose(landmarks);
         const left = point(landmarks, LANDMARKS.leftShoulder);
         const right = point(landmarks, LANDMARKS.rightShoulder);
-        classifyArms(landmarks, left && right ? distance(left, right) : 0, performance.now());
+        const shoulderWidth = left && right ? Math.hypot(left.x - right.x, left.y - right.y) : 0;
+        for (const punch of punchDetector.update(landmarks, shoulderWidth, performance.now(), elements.stance.value)) {
+          recordPunch(punch);
+        }
       } else {
         context.clearRect(0, 0, elements.canvas.width, elements.canvas.height);
-        for (const side of Object.values(armState)) { side.reach = null; side.wrist = null; }
+        punchDetector.reset();
       }
       if (sessionStartedAt) {
         const seconds = Math.floor((Date.now() - sessionStartedAt) / 1000);
@@ -209,7 +165,7 @@ async function startTraining() {
     setStatus('Carregando o modelo de pose. Fique visível e mantenha os braços no enquadramento.');
     landmarker = await getLandmarker();
     if (!stream) return;
-    setStatus('Treino ativo. Movimente-se em um espaço livre.');
+    setStatus('Treino ativo. Comece em guarda e recolha os braços entre os golpes.');
     renderFrame();
   } catch (error) {
     stopTraining();
@@ -234,7 +190,7 @@ function stopTraining() {
   sessionStartedAt = 0;
   lastVideoTime = -1;
   context.clearRect(0, 0, elements.canvas.width, elements.canvas.height);
-  for (const side of Object.values(armState)) { side.reach = null; side.wrist = null; }
+  punchDetector.reset();
 }
 
 function resetCounts() {
@@ -247,7 +203,7 @@ function resetCounts() {
   elements.total.textContent = '0';
   elements.elapsed.textContent = '00:00';
   elements.lastPunch.hidden = true;
-  for (const side of Object.values(armState)) { side.reach = null; side.wrist = null; side.lastPunch = 0; }
+  punchDetector.reset();
   sessionStartedAt = stream ? Date.now() : 0;
   setStatus(stream ? 'Contagem zerada. Continue seu treino.' : 'Contagem zerada. Inicie o treino quando estiver pronto.');
 }
