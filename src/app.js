@@ -1,6 +1,6 @@
 const MODEL_URL = './vendor/mediapipe/pose_landmarker_lite.task';
 const WASM_URL = './vendor/mediapipe/wasm';
-const VISION_MODULE_URL = './vendor/mediapipe/vision_bundle.mjs';
+const VISION_MODULE_URL = '../vendor/mediapipe/vision_bundle.mjs';
 const LANDMARKS = { leftShoulder: 11, rightShoulder: 12, leftElbow: 13, rightElbow: 14, leftWrist: 15, rightWrist: 16 };
 const PUNCH_COOLDOWN_MS = 480;
 
