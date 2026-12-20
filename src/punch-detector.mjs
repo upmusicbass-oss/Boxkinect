@@ -7,9 +7,9 @@ const LANDMARKS = {
   rightWrist: 16,
 };
 
-const SMOOTHING = 0.5;
-const GUARD_FRAMES = 3;
-const PUNCH_COOLDOWN_MS = 350;
+const SMOOTHING = 0.65;
+const GUARD_FRAMES = 1;
+const PUNCH_COOLDOWN_MS = 180;
 
 function visiblePoint(landmarks, index) {
   const landmark = landmarks[index];
@@ -18,6 +18,14 @@ function visiblePoint(landmarks, index) {
 
 function distance(a, b) {
   return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function wristTravelFromBaseline(wrist, baseline, shoulderWidth) {
+  return baseline ? distance(wrist, baseline) / shoulderWidth : 0;
+}
+
+function horizontalTravelAfterBaseline(wrist, baseline, shoulderWidth) {
+  return baseline ? Math.abs(wrist.x - baseline.x) / shoulderWidth : 0;
 }
 
 function distance3d(a, b) {
@@ -140,7 +148,8 @@ export function createPunchDetector() {
         ? angle
         : state.angle + (angle - state.angle) * SMOOTHING;
 
-      const inGuard = (bothHandsNearChin || (state.reach < 1 && state.angle >= 40 && state.angle <= 150));
+      const inGuard = (bothHandsNearChin
+        || (state.reach < 1.25 && state.angle >= 25 && state.angle <= 170));
       if (state.phase === 'seeking-guard') {
         state.guardFrames = inGuard ? state.guardFrames + 1 : 0;
         if (state.guardFrames >= GUARD_FRAMES) {
@@ -174,6 +183,42 @@ export function createPunchDetector() {
         continue;
       }
 
+      if (state.phase === 'armed') {
+        const armedWorldTravel = state.worldWrist && state.guardWorldWrist && worldShoulderWidth
+          ? distance3d(state.worldWrist, state.guardWorldWrist) / worldShoulderWidth
+          : 0;
+        const armedDepthTravel = state.worldWrist && state.guardWorldWrist && worldShoulderWidth
+          ? Math.abs(state.worldWrist.z - state.guardWorldWrist.z) / worldShoulderWidth
+          : 0;
+        const armedWristTravel = wristTravelFromBaseline(state.wrist, state.guardWrist, shoulderWidth);
+        const armedHorizontalTravel = horizontalTravelAfterBaseline(state.wrist, state.guardWrist, shoulderWidth);
+        if (!state.chinGuard && armedWristTravel >= 0.055 && armedHorizontalTravel >= 0.04) {
+          punches.push('hook');
+          state.phase = 'recovering';
+          state.lastPunch = now;
+          continue;
+        }
+        if (state.chinGuard && bothHandsNearChin
+          && wristTravelFromBaseline(state.wrist, state.guardWrist, shoulderWidth) < 0.05
+          && armedWorldTravel < 0.06
+          && armedDepthTravel < 0.04) {
+          state.guardReach = state.reach;
+          state.guardWrist = { ...state.wrist };
+          state.guardWorldWrist = state.worldWrist && { ...state.worldWrist };
+          state.guardAngle = state.angle;
+          continue;
+        }
+        if (!state.chinGuard && inGuard
+          && wristTravelFromBaseline(state.wrist, state.guardWrist, shoulderWidth) < 0.05
+          && Math.abs(state.reach - state.guardReach) < 0.03
+          && horizontalTravelAfterBaseline(state.wrist, state.guardWrist, shoulderWidth) < 0.08) {
+          state.guardReach = state.reach;
+          state.guardWrist = { ...state.wrist };
+          state.guardAngle = state.angle;
+          continue;
+        }
+      }
+
       if (now - state.lastPunch < PUNCH_COOLDOWN_MS) continue;
 
       const reachChange = state.reach - state.guardReach;
@@ -187,21 +232,23 @@ export function createPunchDetector() {
         : 0;
       let kind = null;
       if (state.chinGuard) {
-        const movementDetected = wristTravel >= 0.16 || worldTravel >= 0.1 || state.angle - state.guardAngle >= 18;
-        const strikeDetected = reachChange >= 0.035 || wristTravel >= 0.2 || worldTravel >= 0.1;
+        const movementDetected = wristTravel >= 0.07 || worldTravel >= 0.06 || state.angle - state.guardAngle >= 8;
+        const strikeDetected = reachChange >= 0.015 || wristTravel >= 0.08 || worldTravel >= 0.06;
         if (movementDetected && strikeDetected) {
-          if (reachChange >= 0.04 || state.angle >= 120 || state.angle - state.guardAngle >= 25 || depthTravel >= 0.1) {
+          if (reachChange >= 0.02 || state.angle >= 105 || state.angle - state.guardAngle >= 12 || depthTravel >= 0.04) {
             const leadSide = stance === 'orthodox' ? 'left' : 'right';
             kind = side === leadSide ? 'jab' : 'cross';
-          } else if (state.angle >= 55 && state.angle <= 145 && (horizontalTravel >= 0.08 || wristTravel >= 0.2 || depthTravel >= 0.1)) {
+          } else if (state.angle >= 35 && state.angle <= 155 && (horizontalTravel >= 0.04 || wristTravel >= 0.08 || depthTravel >= 0.04)) {
             kind = 'hook';
           }
         }
-      } else if (state.reach >= 0.82 && reachChange >= 0.1 && state.angle >= 135) {
+      } else if (reachChange >= 0.015 || state.angle >= 115) {
         const leadSide = stance === 'orthodox' ? 'left' : 'right';
         kind = side === leadSide ? 'jab' : 'cross';
-      } else if (state.angle >= 65 && state.angle <= 105 && reachChange < 0.18 && wristTravel >= 0.3 && horizontalTravel >= 0.12) {
+      } else if (horizontalTravel >= 0.04 && wristTravel >= 0.055) {
         kind = 'hook';
+      } else if (wristTravel >= 0.055 || worldTravel >= 0.045 || depthTravel >= 0.035) {
+        kind = side === (stance === 'orthodox' ? 'left' : 'right') ? 'jab' : 'cross';
       }
 
       if (kind) {

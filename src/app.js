@@ -136,7 +136,7 @@ function renderFrame() {
         const chinGuardActive = punchDetector.isChinGuardActive();
         elements.guardIndicator.hidden = false;
         elements.guardIndicator.style.display = 'flex';
-        elements.guardText.textContent = chinGuardActive ? 'GUARDA DETECTADA' : 'PUNHOS NO QUEIXO';
+        elements.guardText.textContent = chinGuardActive ? 'GUARDA · MAX' : 'SENSIBILIDADE MAX';
         elements.guardIndicator.classList.toggle('is-guarded', chinGuardActive);
         elements.guardIndicator.style.borderColor = chinGuardActive ? '#d9ff6166' : '#ffffff20';
         elements.guardIndicator.style.background = chinGuardActive ? '#14170fdb' : '#111318bb';
@@ -145,7 +145,7 @@ function renderFrame() {
         punchDetector.reset();
         elements.guardIndicator.hidden = false;
         elements.guardIndicator.style.display = 'flex';
-        elements.guardText.textContent = 'PUNHOS NO QUEIXO';
+        elements.guardText.textContent = 'SENSIBILIDADE MAX';
         elements.guardIndicator.classList.remove('is-guarded');
         elements.guardIndicator.style.borderColor = '#ffffff20';
         elements.guardIndicator.style.background = '#111318bb';
@@ -182,7 +182,7 @@ async function startTraining() {
     if (!stream) return;
     elements.guardIndicator.hidden = false;
     elements.guardIndicator.style.display = 'flex';
-    setStatus('Fique como na referência: os dois punhos junto ao queixo. A guarda ativa a contagem; volte a ela após cada golpe.');
+    setStatus('Treino ativo em sensibilidade máxima. Qualquer avanço lateral ou em direção à câmera será contado.');
     renderFrame();
   } catch (error) {
     stopTraining();
