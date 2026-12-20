@@ -9,7 +9,6 @@ const elements = {
   video: document.querySelector('#camera'),
   canvas: document.querySelector('#overlay'),
   frame: document.querySelector('#camera-frame'),
-  placeholder: document.querySelector('#placeholder'),
   cameraLabel: document.querySelector('#camera-label'),
   status: document.querySelector('#status'),
   start: document.querySelector('#start-button'),
@@ -29,6 +28,7 @@ const context = elements.canvas.getContext('2d');
 const counts = { jab: 0, cross: 0, hook: 0 };
 const armState = { left: { reach: null, wrist: null, lastPunch: 0 }, right: { reach: null, wrist: null, lastPunch: 0 } };
 let landmarkerPromise;
+let landmarker;
 let stream;
 let animationFrame;
 let sessionStartedAt = 0;
@@ -133,15 +133,28 @@ function classifyArms(landmarks, shoulderWidth, now) {
   }
 }
 
+async function createLandmarker(delegate) {
+  const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
+  return PoseLandmarker.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: MODEL_URL, delegate },
+    runningMode: 'VIDEO',
+    numPoses: 1,
+  });
+}
+
 async function getLandmarker() {
   if (!landmarkerPromise) {
     landmarkerPromise = (async () => {
-      const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
-      return PoseLandmarker.createFromOptions(fileset, {
-        baseOptions: { modelAssetPath: MODEL_URL, delegate: 'GPU' },
-        runningMode: 'VIDEO',
-        numPoses: 1,
-      });
+      try {
+        return await createLandmarker('GPU');
+      } catch (gpuError) {
+        setStatus('GPU indisponível; tentando modo de processamento compatível…');
+        try {
+          return await createLandmarker('CPU');
+        } catch (cpuError) {
+          throw new Error(`Falha no GPU (${gpuError.message}) e no CPU (${cpuError.message}).`);
+        }
+      }
     })().catch((error) => {
       landmarkerPromise = undefined;
       throw error;
@@ -151,19 +164,17 @@ async function getLandmarker() {
 }
 
 function renderFrame() {
-  if (!stream || elements.video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
-  if (elements.video.currentTime !== lastVideoTime) {
+  if (!stream) return;
+  if (elements.video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && elements.video.currentTime !== lastVideoTime) {
     lastVideoTime = elements.video.currentTime;
-    const result = landmarkerPromise && undefined;
-    void result;
-    getLandmarker().then((landmarker) => {
-      if (!stream) return;
+    try {
       const pose = landmarker.detectForVideo(elements.video, performance.now());
       if (pose.landmarks?.length) {
-        drawPose(pose.landmarks[0]);
-        const left = point(pose.landmarks[0], LANDMARKS.leftShoulder);
-        const right = point(pose.landmarks[0], LANDMARKS.rightShoulder);
-        classifyArms(pose.landmarks[0], left && right ? distance(left, right) : 0, performance.now());
+        const landmarks = pose.landmarks[0];
+        drawPose(landmarks);
+        const left = point(landmarks, LANDMARKS.leftShoulder);
+        const right = point(landmarks, LANDMARKS.rightShoulder);
+        classifyArms(landmarks, left && right ? distance(left, right) : 0, performance.now());
       } else {
         context.clearRect(0, 0, elements.canvas.width, elements.canvas.height);
         for (const side of Object.values(armState)) { side.reach = null; side.wrist = null; }
@@ -172,10 +183,11 @@ function renderFrame() {
         const seconds = Math.floor((Date.now() - sessionStartedAt) / 1000);
         elements.elapsed.textContent = `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
       }
-    }).catch((error) => {
+    } catch (error) {
       stopTraining();
-      setStatus(`Não foi possível iniciar a detecção: ${error.message}`, true);
-    });
+      setStatus(`Não foi possível continuar a detecção: ${error.message}`, true);
+      return;
+    }
   }
   animationFrame = requestAnimationFrame(renderFrame);
 }
@@ -195,9 +207,8 @@ async function startTraining() {
     sessionStartedAt = Date.now();
     lastVideoTime = -1;
     setStatus('Carregando o modelo de pose. Fique visível e mantenha os braços no enquadramento.');
-    const landmarker = await getLandmarker();
+    landmarker = await getLandmarker();
     if (!stream) return;
-    landmarker.detectForVideo(elements.video, performance.now());
     setStatus('Treino ativo. Movimente-se em um espaço livre.');
     renderFrame();
   } catch (error) {
