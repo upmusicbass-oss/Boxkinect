@@ -63,13 +63,18 @@ function createArmState() {
 
 export function createPunchDetector() {
   const arms = { left: createArmState(), right: createArmState() };
+  let chinGuardActive = false;
 
   function reset() {
     Object.assign(arms, { left: createArmState(), right: createArmState() });
+    chinGuardActive = false;
   }
 
   function update(landmarks, shoulderWidth, now, stance, worldLandmarks) {
-    if (!shoulderWidth) return [];
+    if (!shoulderWidth) {
+      chinGuardActive = false;
+      return [];
+    }
     const punches = [];
     const mouthLeft = visiblePoint(landmarks, 9);
     const mouthRight = visiblePoint(landmarks, 10);
@@ -77,10 +82,11 @@ export function createPunchDetector() {
     const rightWrist = visiblePoint(landmarks, LANDMARKS.rightWrist);
     const mouth = mouthLeft && mouthRight
       ? { x: (mouthLeft.x + mouthRight.x) / 2, y: (mouthLeft.y + mouthRight.y) / 2 }
-      : null;
+      : visiblePoint(landmarks, 0);
     const bothHandsNearChin = Boolean(mouth && leftWrist && rightWrist
       && distance(leftWrist, mouth) / shoulderWidth <= 1
       && distance(rightWrist, mouth) / shoulderWidth <= 1);
+    chinGuardActive = bothHandsNearChin;
     const worldLeftShoulder = visiblePoint(worldLandmarks ?? [], LANDMARKS.leftShoulder);
     const worldRightShoulder = visiblePoint(worldLandmarks ?? [], LANDMARKS.rightShoulder);
     const worldShoulderWidth = worldLeftShoulder && worldRightShoulder
@@ -171,5 +177,5 @@ export function createPunchDetector() {
     return punches;
   }
 
-  return { update, reset };
+  return { update, reset, isChinGuardActive: () => chinGuardActive };
 }

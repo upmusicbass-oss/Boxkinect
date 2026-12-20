@@ -182,6 +182,7 @@ test('both hands at the chin activate more sensitive guard calibration', () => {
     run(detector, guard, timestamp, true, true);
     timestamp += 33;
   }
+  assert.equal(detector.isChinGuardActive(), true);
 
   const punches = [];
   for (let frame = 1; frame <= 12; frame += 1) {

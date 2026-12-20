@@ -10,6 +10,8 @@ const elements = {
   canvas: document.querySelector('#overlay'),
   frame: document.querySelector('#camera-frame'),
   cameraLabel: document.querySelector('#camera-label'),
+  guardIndicator: document.querySelector('#guard-indicator'),
+  guardText: document.querySelector('#guard-text'),
   status: document.querySelector('#status'),
   start: document.querySelector('#start-button'),
   stop: document.querySelector('#stop-button'),
@@ -131,9 +133,22 @@ function renderFrame() {
         for (const punch of punchDetector.update(landmarks, shoulderWidth, performance.now(), elements.stance.value, pose.worldLandmarks?.[0])) {
           recordPunch(punch);
         }
+        const chinGuardActive = punchDetector.isChinGuardActive();
+        elements.guardIndicator.hidden = false;
+        elements.guardIndicator.style.display = 'flex';
+        elements.guardText.textContent = chinGuardActive ? 'GUARDA DETECTADA' : 'PUNHOS NO QUEIXO';
+        elements.guardIndicator.classList.toggle('is-guarded', chinGuardActive);
+        elements.guardIndicator.style.borderColor = chinGuardActive ? '#d9ff6166' : '#ffffff20';
+        elements.guardIndicator.style.background = chinGuardActive ? '#14170fdb' : '#111318bb';
       } else {
         context.clearRect(0, 0, elements.canvas.width, elements.canvas.height);
         punchDetector.reset();
+        elements.guardIndicator.hidden = false;
+        elements.guardIndicator.style.display = 'flex';
+        elements.guardText.textContent = 'PUNHOS NO QUEIXO';
+        elements.guardIndicator.classList.remove('is-guarded');
+        elements.guardIndicator.style.borderColor = '#ffffff20';
+        elements.guardIndicator.style.background = '#111318bb';
       }
       if (sessionStartedAt) {
         const seconds = Math.floor((Date.now() - sessionStartedAt) / 1000);
@@ -165,7 +180,9 @@ async function startTraining() {
     setStatus('Carregando o modelo de pose. Fique visível e mantenha os braços no enquadramento.');
     landmarker = await getLandmarker();
     if (!stream) return;
-    setStatus('Treino ativo. Mantenha os dois punhos perto do queixo para maior sensibilidade e recolha o braço após cada golpe.');
+    elements.guardIndicator.hidden = false;
+    elements.guardIndicator.style.display = 'flex';
+    setStatus('Fique como na referência: os dois punhos junto ao queixo. A guarda ativa a contagem; volte a ela após cada golpe.');
     renderFrame();
   } catch (error) {
     stopTraining();
@@ -185,6 +202,11 @@ function stopTraining() {
   elements.video.srcObject = null;
   elements.frame.classList.remove('is-live');
   elements.cameraLabel.textContent = 'CÂMERA DESLIGADA';
+  elements.guardIndicator.hidden = true;
+  elements.guardIndicator.style.display = 'none';
+  elements.guardIndicator.classList.remove('is-guarded');
+  elements.guardIndicator.style.borderColor = '';
+  elements.guardIndicator.style.background = '';
   elements.stop.disabled = true;
   elements.start.disabled = false;
   sessionStartedAt = 0;
