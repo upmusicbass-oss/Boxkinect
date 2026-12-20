@@ -12,6 +12,9 @@ const elements = {
   cameraLabel: document.querySelector('#camera-label'),
   guardIndicator: document.querySelector('#guard-indicator'),
   guardText: document.querySelector('#guard-text'),
+  sound: document.querySelector('#sound-button'),
+  targetFigure: document.querySelector('#target-figure'),
+  targetMessage: document.querySelector('#target-message'),
   status: document.querySelector('#status'),
   start: document.querySelector('#start-button'),
   stop: document.querySelector('#stop-button'),
@@ -36,6 +39,8 @@ let animationFrame;
 let sessionStartedAt = 0;
 let lastVideoTime = -1;
 let punchFlashTimeout;
+let audioContext;
+let soundEnabled = true;
 
 function setStatus(message, isError = false) {
   elements.status.textContent = message;
@@ -74,7 +79,72 @@ function drawPose(landmarks) {
   }
 }
 
-function recordPunch(kind) {
+function preparePunchAudio() {
+  if (!soundEnabled || audioContext) return;
+  const AudioContextClass = window.AudioContext;
+  if (!AudioContextClass) {
+    soundEnabled = false;
+    elements.sound.disabled = true;
+    elements.sound.setAttribute('aria-pressed', 'false');
+    elements.sound.setAttribute('aria-label', 'Som indisponível neste navegador');
+    setStatus('Áudio não está disponível neste navegador; o treino continuará sem som.');
+    return;
+  }
+  audioContext = new AudioContextClass();
+  audioContext.resume().catch(() => {
+    setStatus('O navegador bloqueou o áudio. Toque no botão de som para ativá-lo.');
+  });
+}
+
+function playPunchSound(kind) {
+  if (!soundEnabled) return;
+  try {
+    preparePunchAudio();
+    if (!audioContext || audioContext.state !== 'running') return;
+
+    const now = audioContext.currentTime;
+    const frequencies = { jab: 155, cross: 105, hook: 125 };
+    const oscillator = audioContext.createOscillator();
+    const toneGain = audioContext.createGain();
+    oscillator.type = 'triangle';
+    oscillator.frequency.setValueAtTime(frequencies[kind], now);
+    oscillator.frequency.exponentialRampToValueAtTime(48, now + 0.12);
+    toneGain.gain.setValueAtTime(0.3, now);
+    toneGain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+    oscillator.connect(toneGain);
+    toneGain.connect(audioContext.destination);
+    oscillator.start(now);
+    oscillator.stop(now + 0.14);
+
+    const length = Math.floor(audioContext.sampleRate * 0.07);
+    const noiseBuffer = audioContext.createBuffer(1, length, audioContext.sampleRate);
+    const noiseData = noiseBuffer.getChannelData(0);
+    for (let index = 0; index < length; index += 1) {
+      noiseData[index] = (Math.random() * 2 - 1) * (1 - index / length);
+    }
+    const noise = audioContext.createBufferSource();
+    const noiseGain = audioContext.createGain();
+    noise.buffer = noiseBuffer;
+    noiseGain.gain.setValueAtTime(0.16, now);
+    noiseGain.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
+    noise.connect(noiseGain);
+    noiseGain.connect(audioContext.destination);
+    noise.start(now);
+    noise.stop(now + 0.08);
+  } catch (error) {
+    setStatus(`Não foi possível reproduzir o som do golpe: ${error.message}`, true);
+  }
+}
+
+function animateTarget(kind) {
+  const labels = { jab: 'Jab!', cross: 'Direto!', hook: 'Gancho!' };
+  elements.targetMessage.textContent = `${labels[kind]} Golpe detectado`;
+  elements.targetFigure.classList.remove('hit-jab', 'hit-cross', 'hit-hook', 'is-hit');
+  void elements.targetFigure.offsetWidth;
+  elements.targetFigure.classList.add(`hit-${kind}`, 'is-hit');
+}
+
+export function recordPunch(kind) {
   counts[kind] += 1;
   elements.jab.textContent = counts.jab;
   elements.cross.textContent = counts.cross;
@@ -83,6 +153,8 @@ function recordPunch(kind) {
   const labels = { jab: 'JAB', cross: 'DIRETO', hook: 'GANCHO' };
   elements.lastPunchName.textContent = labels[kind];
   elements.lastPunch.hidden = false;
+  animateTarget(kind);
+  playPunchSound(kind);
   clearTimeout(punchFlashTimeout);
   punchFlashTimeout = setTimeout(() => { elements.lastPunch.hidden = true; }, 1050);
 }
@@ -165,6 +237,7 @@ function renderFrame() {
 
 async function startTraining() {
   elements.start.disabled = true;
+  preparePunchAudio();
   setStatus('Solicitando acesso à câmera…');
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } } });
@@ -225,6 +298,8 @@ function resetCounts() {
   elements.total.textContent = '0';
   elements.elapsed.textContent = '00:00';
   elements.lastPunch.hidden = true;
+  elements.targetMessage.textContent = 'Pronto para o primeiro golpe';
+  elements.targetFigure.classList.remove('hit-jab', 'hit-cross', 'hit-hook', 'is-hit');
   punchDetector.reset();
   sessionStartedAt = stream ? Date.now() : 0;
   setStatus(stream ? 'Contagem zerada. Continue seu treino.' : 'Contagem zerada. Inicie o treino quando estiver pronto.');
@@ -236,4 +311,11 @@ elements.stop.addEventListener('click', () => {
   setStatus('Treino encerrado. Sua contagem continua nesta página.');
 });
 elements.reset.addEventListener('click', resetCounts);
+elements.sound.addEventListener('click', () => {
+  soundEnabled = !soundEnabled;
+  elements.sound.setAttribute('aria-pressed', String(soundEnabled));
+  elements.sound.setAttribute('aria-label', soundEnabled ? 'Som ligado' : 'Som desligado');
+  elements.sound.title = soundEnabled ? 'Desativar som' : 'Ativar som';
+  if (soundEnabled) preparePunchAudio();
+});
 window.addEventListener('beforeunload', stopTraining);

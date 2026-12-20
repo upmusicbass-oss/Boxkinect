@@ -17,6 +17,7 @@ Depois acesse `http://localhost:8000` e permita o acesso à câmera. O aplicativ
 - Identifica pose corporal pela câmera e desenha o esqueleto sobre a imagem.
 - Conta jab, direto e gancho com detecção suavizada e fases de guarda, golpe e retorno; escolha a base (ortodoxa/canhota) para separar mão da frente e de trás.
 - Mostra contagem por golpe e duração da sessão.
+- Um boneco reage visualmente a cada golpe detectado, com efeito sonoro de impacto; o som pode ser ativado ou silenciado pelo botão de nota musical.
 - O vídeo é processado localmente no navegador e não é gravado nem enviado pelo app.
 
 No modo de sensibilidade máxima, o app conta avanços, mudanças laterais e movimentos em profundidade dos dois braços com limiares baixos. Para segmentar melhor, mantenha os dois punhos perto do queixo até o indicador mostrar “GUARDA · MAX”. Movimentos pequenos ainda podem ser reconhecidos como golpes, portanto use o app como contador aproximado.

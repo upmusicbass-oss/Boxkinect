@@ -59,8 +59,32 @@
         </div>
 
         <aside class="stats-panel" aria-label="Contagem de golpes">
-          <div class="stats-heading"><div><p class="eyebrow">SESSÃO ATUAL</p><h2>Seus golpes</h2></div><button class="reset-button" id="reset-button" type="button" aria-label="Zerar contagem">↺</button></div>
+          <div class="stats-heading">
+            <div><p class="eyebrow">SESSÃO ATUAL</p><h2>Seus golpes</h2></div>
+            <div class="stats-actions">
+              <button class="sound-button" id="sound-button" type="button" aria-label="Som ligado" aria-pressed="true" title="Desativar som">♪</button>
+              <button class="reset-button" id="reset-button" type="button" aria-label="Zerar contagem">↺</button>
+            </div>
+          </div>
           <div class="total-card"><span>TOTAL DE GOLPES</span><strong id="total-count">0</strong><span class="total-caption">movimente-se para começar</span></div>
+          <div class="target-card" aria-label="Alvo de treino que reage aos golpes detectados">
+            <div class="target-copy"><p class="eyebrow">ALVO DE TREINO</p><strong id="target-message" aria-live="polite">Pronto para o primeiro golpe</strong><span>Reage a cada golpe detectado</span></div>
+            <svg class="target-figure" id="target-figure" viewBox="0 0 100 130" role="img" aria-label="Boneco de treino">
+              <ellipse cx="50" cy="124" rx="32" ry="4" fill="#ffffff15" />
+              <g class="target-body">
+                <path d="M37 38 Q50 31 63 38 L72 76 Q70 84 63 82 L60 64 L62 111 L52 115 L49 83 L46 115 L36 112 L39 63 L34 82 Q27 84 25 77Z" fill="#d9ff61" />
+                <circle cx="50" cy="22" r="13" fill="#f1c9a5" />
+                <path d="M37 20 Q38 5 51 7 Q64 8 64 21 Q57 15 50 16 Q44 18 37 20Z" fill="#34363a" />
+                <path d="M35 42 L23 52 L16 39 M65 42 L77 52 L84 39" fill="none" stroke="#f1c9a5" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" />
+                <path d="M10 35 Q16 29 23 35 L25 42 Q21 49 14 46 Q8 43 10 35Z M77 35 Q84 29 90 35 L91 42 Q87 49 80 46 Q75 43 77 35Z" fill="#ff704f" stroke="#ffb098" stroke-width="2" />
+                <path d="M39 110 L38 120 M59 110 L61 120" stroke="#f1c9a5" stroke-width="7" stroke-linecap="round" />
+              </g>
+              <g class="target-impact" aria-hidden="true">
+                <path d="M76 25 L80 17 L84 25 L92 21 L90 30 L99 34 L90 39 L94 47 L84 44 L79 52 L76 43 L67 46 L71 37 L63 32 L72 29Z" fill="#d9ff61" />
+                <circle cx="81" cy="34" r="5" fill="#fff" />
+              </g>
+            </svg>
+          </div>
           <div class="punch-list">
             <div class="punch-row"><span class="punch-icon jab-icon">01</span><span class="punch-label">Jab<small>Mão da frente</small></span><strong id="jab-count">0</strong></div>
             <div class="punch-row"><span class="punch-icon cross-icon">02</span><span class="punch-label">Direto<small>Mão de trás</small></span><strong id="cross-count">0</strong></div>
