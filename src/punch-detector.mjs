@@ -7,8 +7,8 @@ const LANDMARKS = {
   rightWrist: 16,
 };
 
-const SMOOTHING = 0.35;
-const GUARD_FRAMES = 4;
+const SMOOTHING = 0.5;
+const GUARD_FRAMES = 3;
 const PUNCH_COOLDOWN_MS = 350;
 
 function visiblePoint(landmarks, index) {
@@ -81,7 +81,7 @@ export function createPunchDetector() {
         ? angle
         : state.angle + (angle - state.angle) * SMOOTHING;
 
-      const inGuard = state.reach < 0.9 && state.angle >= 45 && state.angle <= 140;
+      const inGuard = state.reach < 1 && state.angle >= 40 && state.angle <= 150;
       if (state.phase === 'seeking-guard') {
         state.guardFrames = inGuard ? state.guardFrames + 1 : 0;
         if (state.guardFrames >= GUARD_FRAMES) {
@@ -94,8 +94,8 @@ export function createPunchDetector() {
 
       if (state.phase === 'recovering') {
         const returnedToGuard = inGuard
-          && state.reach <= state.guardReach + 0.12
-          && distance(state.wrist, state.guardWrist) / shoulderWidth < 0.2;
+          && state.reach <= state.guardReach + 0.16
+          && distance(state.wrist, state.guardWrist) / shoulderWidth < 0.28;
         if (returnedToGuard) {
           state.phase = 'armed';
           state.guardReach = state.reach;
@@ -110,10 +110,10 @@ export function createPunchDetector() {
       const wristTravel = distance(state.wrist, state.guardWrist) / shoulderWidth;
       const horizontalTravel = Math.abs(state.wrist.x - state.guardWrist.x) / shoulderWidth;
       let kind = null;
-      if (state.reach >= 0.9 && reachChange >= 0.16 && state.angle >= 148) {
+      if (state.reach >= 0.82 && reachChange >= 0.1 && state.angle >= 135) {
         const leadSide = stance === 'orthodox' ? 'left' : 'right';
         kind = side === leadSide ? 'jab' : 'cross';
-      } else if (state.angle >= 70 && state.angle <= 125 && reachChange < 0.12 && wristTravel >= 0.45 && horizontalTravel >= 0.18) {
+      } else if (state.angle >= 65 && state.angle <= 105 && reachChange < 0.18 && wristTravel >= 0.3 && horizontalTravel >= 0.12) {
         kind = 'hook';
       }
 

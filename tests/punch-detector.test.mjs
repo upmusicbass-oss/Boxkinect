@@ -21,6 +21,12 @@ const hooked = {
   rightElbow: guard.rightElbow,
   rightWrist: guard.rightWrist,
 };
+const moderateJab = {
+  leftElbow: { x: 0.31, y: 0.3 },
+  leftWrist: { x: 0.24, y: 0.34 },
+  rightElbow: guard.rightElbow,
+  rightWrist: guard.rightWrist,
+};
 
 function landmarks(arms) {
   const points = Array.from({ length: 33 }, () => ({ x: 0, y: 0, visibility: 0 }));
@@ -118,4 +124,24 @@ test('a bent-arm lateral punch is classified as a hook', () => {
     timestamp += 33;
   }
   assert.deepEqual(punches, ['hook']);
+});
+
+test('a shorter jab is detected before full arm extension', () => {
+  const detector = createPunchDetector();
+  let timestamp = 0;
+  for (let frame = 0; frame < 10; frame += 1) {
+    run(detector, guard, timestamp);
+    timestamp += 33;
+  }
+
+  const punches = [];
+  for (let frame = 1; frame <= 12; frame += 1) {
+    punches.push(...run(detector, interpolate(guard, moderateJab, frame / 12), timestamp));
+    timestamp += 33;
+  }
+  for (let frame = 0; frame < 8; frame += 1) {
+    punches.push(...run(detector, moderateJab, timestamp));
+    timestamp += 33;
+  }
+  assert.deepEqual(punches, ['jab']);
 });

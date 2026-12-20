@@ -19,7 +19,7 @@ Depois acesse `http://localhost:8000` e permita o acesso à câmera. O aplicativ
 - Mostra contagem por golpe e duração da sessão.
 - O vídeo é processado localmente no navegador e não é gravado nem enviado pelo app.
 
-Para contar, comece em guarda, execute o golpe e recolha o braço antes da próxima repetição. A detecção filtra pequenos tremores e não reconta um braço que continua estendido.
+Para contar, comece em guarda, execute o golpe (não é necessário estender completamente o braço) e recolha-o antes da próxima repetição. A detecção filtra pequenos tremores e não reconta um braço que continua estendido.
 
 A classificação é aproximada: uma câmera RGB 2D pode confundir golpes, especialmente com oclusões, pouca luz, enquadramento incompleto ou câmera em ângulo. O app não substitui orientação de um treinador e não avalia segurança ou qualidade técnica. Use espaço livre e não golpeie objetos ou pessoas.
 
