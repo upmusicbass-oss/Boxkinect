@@ -48,15 +48,28 @@ function smoothPoint(previous, current) {
   };
 }
 
+function smoothWorldPoint(previous, current) {
+  if (!current) return null;
+  const point = smoothPoint(previous, current);
+  point.z = previous?.z === undefined
+    ? current.z
+    : previous.z + (current.z - previous.z) * SMOOTHING;
+  return point;
+}
+
 function createArmState() {
   return {
     phase: 'seeking-guard',
     guardFrames: 0,
+    recoveryFrames: 0,
     reach: null,
     wrist: null,
+    worldWrist: null,
     angle: null,
     guardReach: null,
     guardWrist: null,
+    guardWorldWrist: null,
+    guardAngle: null,
     lastPunch: -Infinity,
   };
 }
@@ -122,6 +135,7 @@ export function createPunchDetector() {
         ? reach
         : state.reach + (reach - state.reach) * SMOOTHING;
       state.wrist = smoothPoint(state.wrist, wrist);
+      state.worldWrist = smoothWorldPoint(state.worldWrist, worldWrist);
       state.angle = state.angle === null
         ? angle
         : state.angle + (angle - state.angle) * SMOOTHING;
@@ -134,19 +148,28 @@ export function createPunchDetector() {
           state.chinGuard = bothHandsNearChin;
           state.guardReach = state.reach;
           state.guardWrist = { ...state.wrist };
+          state.guardWorldWrist = state.worldWrist && { ...state.worldWrist };
+          state.guardAngle = state.angle;
         }
         continue;
       }
 
       if (state.phase === 'recovering') {
+        if (now - state.lastPunch < PUNCH_COOLDOWN_MS) {
+          state.recoveryFrames = 0;
+          continue;
+        }
         const returnedToGuard = inGuard
           && state.reach <= state.guardReach + 0.16
           && distance(state.wrist, state.guardWrist) / shoulderWidth < 0.28;
-        if (returnedToGuard) {
+        state.recoveryFrames = returnedToGuard ? state.recoveryFrames + 1 : 0;
+        if (state.recoveryFrames >= GUARD_FRAMES) {
           state.phase = 'armed';
           state.chinGuard = bothHandsNearChin;
           state.guardReach = state.reach;
           state.guardWrist = { ...state.wrist };
+          state.guardWorldWrist = state.worldWrist && { ...state.worldWrist };
+          state.guardAngle = state.angle;
         }
         continue;
       }
@@ -156,11 +179,25 @@ export function createPunchDetector() {
       const reachChange = state.reach - state.guardReach;
       const wristTravel = distance(state.wrist, state.guardWrist) / shoulderWidth;
       const horizontalTravel = Math.abs(state.wrist.x - state.guardWrist.x) / shoulderWidth;
+      const worldTravel = state.worldWrist && state.guardWorldWrist && worldShoulderWidth
+        ? distance3d(state.worldWrist, state.guardWorldWrist) / worldShoulderWidth
+        : 0;
+      const depthTravel = state.worldWrist && state.guardWorldWrist && worldShoulderWidth
+        ? Math.abs(state.worldWrist.z - state.guardWorldWrist.z) / worldShoulderWidth
+        : 0;
       let kind = null;
-      const reachThreshold = state.chinGuard ? 0.055 : 0.1;
-      const minimumReach = state.chinGuard ? state.guardReach + 0.055 : 0.82;
-      const angleThreshold = state.chinGuard ? 125 : 135;
-      if (state.reach >= minimumReach && reachChange >= reachThreshold && state.angle >= angleThreshold) {
+      if (state.chinGuard) {
+        const movementDetected = wristTravel >= 0.16 || worldTravel >= 0.1 || state.angle - state.guardAngle >= 18;
+        const strikeDetected = reachChange >= 0.035 || wristTravel >= 0.2 || worldTravel >= 0.1;
+        if (movementDetected && strikeDetected) {
+          if (reachChange >= 0.04 || state.angle >= 120 || state.angle - state.guardAngle >= 25 || depthTravel >= 0.1) {
+            const leadSide = stance === 'orthodox' ? 'left' : 'right';
+            kind = side === leadSide ? 'jab' : 'cross';
+          } else if (state.angle >= 55 && state.angle <= 145 && (horizontalTravel >= 0.08 || wristTravel >= 0.2 || depthTravel >= 0.1)) {
+            kind = 'hook';
+          }
+        }
+      } else if (state.reach >= 0.82 && reachChange >= 0.1 && state.angle >= 135) {
         const leadSide = stance === 'orthodox' ? 'left' : 'right';
         kind = side === leadSide ? 'jab' : 'cross';
       } else if (state.angle >= 65 && state.angle <= 105 && reachChange < 0.18 && wristTravel >= 0.3 && horizontalTravel >= 0.12) {

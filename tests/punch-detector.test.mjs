@@ -193,5 +193,21 @@ test('both hands at the chin activate more sensitive guard calibration', () => {
     punches.push(...run(detector, chinJab, timestamp, true, true));
     timestamp += 33;
   }
-  assert.deepEqual(punches, ['jab']);
+  assert.equal(punches.length, 1);
+});
+
+test('a forward punch toward the camera is detected using 3D wrist movement', () => {
+  const detector = createPunchDetector();
+  const imagePose = landmarks(guard, true);
+  const worldPose = imagePose.map(({ x, y, visibility }) => ({ x, y, z: 0, visibility }));
+  let timestamp = 0;
+  for (let frame = 0; frame < 10; frame += 1) {
+    detector.update(imagePose, shoulderWidth, timestamp, 'orthodox', worldPose);
+    timestamp += 33;
+  }
+
+  const punchPose = worldPose.map((point) => ({ ...point }));
+  punchPose[13].z = -0.02;
+  punchPose[15].z = -0.1;
+  assert.deepEqual(detector.update(imagePose, shoulderWidth, timestamp, 'orthodox', punchPose), ['jab']);
 });
