@@ -10,7 +10,7 @@ Abra `index.html` em um servidor local (a câmera exige HTTPS ou `localhost`). P
 python3 -m http.server 8000
 ```
 
-Depois acesse `http://localhost:8000` e permita o acesso à câmera. O modelo de pose é carregado no navegador a partir do CDN do MediaPipe na primeira utilização; é necessária conexão à internet.
+Depois acesse `http://localhost:8000` e permita o acesso à câmera. O aplicativo inclui o runtime do MediaPipe e o modelo de pose no próprio repositório, sem depender de CDN ou conexão à internet após o site ser carregado.
 
 ## MVP
 
@@ -23,4 +23,4 @@ A classificação é aproximada: uma câmera RGB 2D pode confundir golpes, espec
 
 ## Compatibilidade
 
-Navegador moderno com suporte a câmera e WebAssembly. Acesso à câmera requer uma origem segura (`localhost` ou HTTPS). O modelo e a biblioteca são carregados de `cdn.jsdelivr.net` e `storage.googleapis.com`.
+Navegador moderno com suporte a câmera e WebAssembly. Acesso à câmera requer uma origem segura (`localhost` ou HTTPS). O modelo e a biblioteca ficam em `vendor/mediapipe`.
