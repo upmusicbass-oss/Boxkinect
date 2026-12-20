@@ -128,7 +128,7 @@ function renderFrame() {
         const left = point(landmarks, LANDMARKS.leftShoulder);
         const right = point(landmarks, LANDMARKS.rightShoulder);
         const shoulderWidth = left && right ? Math.hypot(left.x - right.x, left.y - right.y) : 0;
-        for (const punch of punchDetector.update(landmarks, shoulderWidth, performance.now(), elements.stance.value)) {
+        for (const punch of punchDetector.update(landmarks, shoulderWidth, performance.now(), elements.stance.value, pose.worldLandmarks?.[0])) {
           recordPunch(punch);
         }
       } else {
@@ -165,7 +165,7 @@ async function startTraining() {
     setStatus('Carregando o modelo de pose. Fique visível e mantenha os braços no enquadramento.');
     landmarker = await getLandmarker();
     if (!stream) return;
-    setStatus('Treino ativo. Comece em guarda e recolha os braços entre os golpes.');
+    setStatus('Treino ativo. Mantenha os dois punhos perto do queixo para maior sensibilidade e recolha o braço após cada golpe.');
     renderFrame();
   } catch (error) {
     stopTraining();

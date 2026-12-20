@@ -27,19 +27,33 @@ const moderateJab = {
   rightElbow: guard.rightElbow,
   rightWrist: guard.rightWrist,
 };
+const chinJab = {
+  leftElbow: { x: 0.31, y: 0.3 },
+  leftWrist: { x: 0.256, y: 0.345 },
+  rightElbow: guard.rightElbow,
+  rightWrist: guard.rightWrist,
+};
 
-function landmarks(arms) {
+function landmarks(arms, handsNearChin = false) {
   const points = Array.from({ length: 33 }, () => ({ x: 0, y: 0, visibility: 0 }));
   points[11] = { x: 0.4, y: 0.3, visibility: 1 };
   points[12] = { x: 0.6, y: 0.3, visibility: 1 };
+  if (handsNearChin) {
+    points[9] = { x: 0.49, y: 0.4, visibility: 1 };
+    points[10] = { x: 0.51, y: 0.4, visibility: 1 };
+  }
   for (const [index, key] of [[13, 'leftElbow'], [15, 'leftWrist'], [14, 'rightElbow'], [16, 'rightWrist']]) {
     points[index] = { ...arms[key], visibility: 1 };
   }
   return points;
 }
 
-function run(detector, arms, timestamp) {
-  return detector.update(landmarks(arms), shoulderWidth, timestamp, 'orthodox');
+function run(detector, arms, timestamp, handsNearChin = false, useWorldLandmarks = false) {
+  const pose = landmarks(arms, handsNearChin);
+  const worldPose = useWorldLandmarks
+    ? pose.map(({ x, y, visibility }) => ({ x, y, z: 0, visibility }))
+    : undefined;
+  return detector.update(pose, shoulderWidth, timestamp, 'orthodox', worldPose);
 }
 
 function interpolate(from, to, progress) {
@@ -141,6 +155,41 @@ test('a shorter jab is detected before full arm extension', () => {
   }
   for (let frame = 0; frame < 8; frame += 1) {
     punches.push(...run(detector, moderateJab, timestamp));
+    timestamp += 33;
+  }
+  assert.deepEqual(punches, ['jab']);
+});
+
+test('both hands at the chin activate more sensitive guard calibration', () => {
+  const regularDetector = createPunchDetector();
+  let regularTimestamp = 0;
+  for (let frame = 0; frame < 10; frame += 1) {
+    run(regularDetector, guard, regularTimestamp);
+    regularTimestamp += 33;
+  }
+  for (let frame = 1; frame <= 12; frame += 1) {
+    assert.deepEqual(run(regularDetector, interpolate(guard, chinJab, frame / 12), regularTimestamp), []);
+    regularTimestamp += 33;
+  }
+  for (let frame = 0; frame < 8; frame += 1) {
+    assert.deepEqual(run(regularDetector, chinJab, regularTimestamp), []);
+    regularTimestamp += 33;
+  }
+
+  const detector = createPunchDetector();
+  let timestamp = 0;
+  for (let frame = 0; frame < 10; frame += 1) {
+    run(detector, guard, timestamp, true, true);
+    timestamp += 33;
+  }
+
+  const punches = [];
+  for (let frame = 1; frame <= 12; frame += 1) {
+    punches.push(...run(detector, interpolate(guard, chinJab, frame / 12), timestamp, true, true));
+    timestamp += 33;
+  }
+  for (let frame = 0; frame < 8; frame += 1) {
+    punches.push(...run(detector, chinJab, timestamp, true, true));
     timestamp += 33;
   }
   assert.deepEqual(punches, ['jab']);
