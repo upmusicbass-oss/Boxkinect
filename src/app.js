@@ -1,7 +1,6 @@
-import { FilesetResolver, PoseLandmarker } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22/+esm';
-
 const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
 const WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22/wasm';
+const VISION_MODULE_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22/+esm';
 const LANDMARKS = { leftShoulder: 11, rightShoulder: 12, leftElbow: 13, rightElbow: 14, leftWrist: 15, rightWrist: 16 };
 const PUNCH_COOLDOWN_MS = 480;
 
@@ -134,6 +133,7 @@ function classifyArms(landmarks, shoulderWidth, now) {
 }
 
 async function createLandmarker(delegate) {
+  const { FilesetResolver, PoseLandmarker } = await import(VISION_MODULE_URL);
   const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
   return PoseLandmarker.createFromOptions(fileset, {
     baseOptions: { modelAssetPath: MODEL_URL, delegate },
