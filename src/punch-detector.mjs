@@ -10,10 +10,12 @@ const LANDMARKS = {
 const SMOOTHING = 0.65;
 const GUARD_FRAMES = 1;
 const PUNCH_COOLDOWN_MS = 180;
+const VISIBILITY_THRESHOLD = 0.3;
+const LANDMARK_GRACE_MS = 360;
 
 function visiblePoint(landmarks, index) {
   const landmark = landmarks[index];
-  return landmark && (landmark.visibility ?? 1) >= 0.55 ? landmark : null;
+  return landmark && (landmark.visibility ?? 1) >= VISIBILITY_THRESHOLD ? landmark : null;
 }
 
 function distance(a, b) {
@@ -79,6 +81,7 @@ function createArmState() {
     guardWorldWrist: null,
     guardAngle: null,
     lastPunch: -Infinity,
+    lastSeenAt: null,
   };
 }
 
@@ -92,11 +95,17 @@ export function createPunchDetector() {
   }
 
   function update(landmarks, shoulderWidth, now, stance, worldLandmarks) {
-    if (!shoulderWidth) {
+    if (!Number.isFinite(shoulderWidth) || shoulderWidth <= 0.02) {
       chinGuardActive = false;
       return [];
     }
     const punches = [];
+    const worldLeftShoulder = visiblePoint(worldLandmarks ?? [], LANDMARKS.leftShoulder);
+    const worldRightShoulder = visiblePoint(worldLandmarks ?? [], LANDMARKS.rightShoulder);
+    const worldShoulderWidth = worldLeftShoulder && worldRightShoulder
+      ? distance3d(worldLeftShoulder, worldRightShoulder)
+      : 0;
+    const movementScale = Math.max(shoulderWidth, worldShoulderWidth, 0.12);
     const mouthLeft = visiblePoint(landmarks, 9);
     const mouthRight = visiblePoint(landmarks, 10);
     const leftWrist = visiblePoint(landmarks, LANDMARKS.leftWrist);
@@ -105,14 +114,9 @@ export function createPunchDetector() {
       ? { x: (mouthLeft.x + mouthRight.x) / 2, y: (mouthLeft.y + mouthRight.y) / 2 }
       : visiblePoint(landmarks, 0);
     const bothHandsNearChin = Boolean(mouth && leftWrist && rightWrist
-      && distance(leftWrist, mouth) / shoulderWidth <= 1
-      && distance(rightWrist, mouth) / shoulderWidth <= 1);
+      && distance(leftWrist, mouth) / movementScale <= 1.6
+      && distance(rightWrist, mouth) / movementScale <= 1.6);
     chinGuardActive = bothHandsNearChin;
-    const worldLeftShoulder = visiblePoint(worldLandmarks ?? [], LANDMARKS.leftShoulder);
-    const worldRightShoulder = visiblePoint(worldLandmarks ?? [], LANDMARKS.rightShoulder);
-    const worldShoulderWidth = worldLeftShoulder && worldRightShoulder
-      ? distance3d(worldLeftShoulder, worldRightShoulder)
-      : 0;
 
     for (const side of ['left', 'right']) {
       const shoulder = visiblePoint(landmarks, LANDMARKS[`${side}Shoulder`]);
@@ -124,9 +128,15 @@ export function createPunchDetector() {
       const worldWrist = visiblePoint(worldLandmarks ?? [], LANDMARKS[`${side}Wrist`]);
 
       if (!shoulder || !elbow || !wrist) {
-        Object.assign(state, createArmState());
+        if (state.lastSeenAt === null || now - state.lastSeenAt > LANDMARK_GRACE_MS) {
+          Object.assign(state, createArmState());
+        }
         continue;
       }
+      if (state.lastSeenAt !== null && now - state.lastSeenAt > LANDMARK_GRACE_MS) {
+        Object.assign(state, createArmState());
+      }
+      state.lastSeenAt = now;
 
       const useWorldCoordinates = (state.chinGuard || bothHandsNearChin)
         && worldShoulderWidth
@@ -134,15 +144,17 @@ export function createPunchDetector() {
         && worldElbow
         && worldWrist;
       const reach = useWorldCoordinates
-        ? distance3d(worldShoulder, worldWrist) / worldShoulderWidth
-        : distance(shoulder, wrist) / shoulderWidth;
+        ? distance3d(worldShoulder, worldWrist) / Math.max(worldShoulderWidth, 0.12)
+        : distance(shoulder, wrist) / movementScale;
       const angle = useWorldCoordinates
         ? angleAtElbow3d(worldShoulder, worldElbow, worldWrist)
         : angleAtElbow(shoulder, elbow, wrist);
       state.reach = state.reach === null
         ? reach
         : state.reach + (reach - state.reach) * SMOOTHING;
+      const previousWrist = state.wrist;
       state.wrist = smoothPoint(state.wrist, wrist);
+      const wristStep = previousWrist ? distance(state.wrist, previousWrist) / movementScale : 0;
       state.worldWrist = smoothWorldPoint(state.worldWrist, worldWrist);
       state.angle = state.angle === null
         ? angle
@@ -170,7 +182,7 @@ export function createPunchDetector() {
         }
         const returnedToGuard = inGuard
           && state.reach <= state.guardReach + 0.16
-          && distance(state.wrist, state.guardWrist) / shoulderWidth < 0.28;
+          && distance(state.wrist, state.guardWrist) / movementScale < 0.28;
         state.recoveryFrames = returnedToGuard ? state.recoveryFrames + 1 : 0;
         if (state.recoveryFrames >= GUARD_FRAMES) {
           state.phase = 'armed';
@@ -190,16 +202,17 @@ export function createPunchDetector() {
         const armedDepthTravel = state.worldWrist && state.guardWorldWrist && worldShoulderWidth
           ? Math.abs(state.worldWrist.z - state.guardWorldWrist.z) / worldShoulderWidth
           : 0;
-        const armedWristTravel = wristTravelFromBaseline(state.wrist, state.guardWrist, shoulderWidth);
-        const armedHorizontalTravel = horizontalTravelAfterBaseline(state.wrist, state.guardWrist, shoulderWidth);
-        if (!state.chinGuard && armedWristTravel >= 0.055 && armedHorizontalTravel >= 0.04) {
-          punches.push('hook');
+        const armedHorizontalTravel = horizontalTravelAfterBaseline(state.wrist, state.guardWrist, movementScale);
+        const scaledArmedWristTravel = wristTravelFromBaseline(state.wrist, state.guardWrist, movementScale);
+        if (!state.chinGuard && scaledArmedWristTravel >= 0.055 && armedHorizontalTravel >= 0.04) {
+          if (!punches.length) punches.push('hook');
           state.phase = 'recovering';
           state.lastPunch = now;
           continue;
         }
         if (state.chinGuard && bothHandsNearChin
-          && wristTravelFromBaseline(state.wrist, state.guardWrist, shoulderWidth) < 0.05
+          && wristStep < 0.018
+          && wristTravelFromBaseline(state.wrist, state.guardWrist, movementScale) < 0.05
           && armedWorldTravel < 0.06
           && armedDepthTravel < 0.04) {
           state.guardReach = state.reach;
@@ -209,9 +222,9 @@ export function createPunchDetector() {
           continue;
         }
         if (!state.chinGuard && inGuard
-          && wristTravelFromBaseline(state.wrist, state.guardWrist, shoulderWidth) < 0.05
+          && wristTravelFromBaseline(state.wrist, state.guardWrist, movementScale) < 0.05
           && Math.abs(state.reach - state.guardReach) < 0.03
-          && horizontalTravelAfterBaseline(state.wrist, state.guardWrist, shoulderWidth) < 0.08) {
+          && horizontalTravelAfterBaseline(state.wrist, state.guardWrist, movementScale) < 0.08) {
           state.guardReach = state.reach;
           state.guardWrist = { ...state.wrist };
           state.guardAngle = state.angle;
@@ -222,8 +235,8 @@ export function createPunchDetector() {
       if (now - state.lastPunch < PUNCH_COOLDOWN_MS) continue;
 
       const reachChange = state.reach - state.guardReach;
-      const wristTravel = distance(state.wrist, state.guardWrist) / shoulderWidth;
-      const horizontalTravel = Math.abs(state.wrist.x - state.guardWrist.x) / shoulderWidth;
+      const wristTravel = distance(state.wrist, state.guardWrist) / movementScale;
+      const horizontalTravel = Math.abs(state.wrist.x - state.guardWrist.x) / movementScale;
       const worldTravel = state.worldWrist && state.guardWorldWrist && worldShoulderWidth
         ? distance3d(state.worldWrist, state.guardWorldWrist) / worldShoulderWidth
         : 0;
@@ -252,7 +265,7 @@ export function createPunchDetector() {
       }
 
       if (kind) {
-        punches.push(kind);
+        if (!punches.length) punches.push(kind);
         state.phase = 'recovering';
         state.lastPunch = now;
       }

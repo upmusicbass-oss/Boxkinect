@@ -28,6 +28,8 @@ A classificação é aproximada: uma câmera RGB 2D pode confundir golpes, espec
 
 Navegador moderno com suporte a câmera e WebAssembly. Acesso à câmera requer uma origem segura (`localhost` ou HTTPS). O modelo e a biblioteca ficam em `vendor/mediapipe`.
 
+Para a câmera reconhecer melhor os golpes, posicione-a na altura do peito, ilumine o corpo pela frente (evite uma janela muito clara atrás de você) e mantenha rosto, ombros e punhos visíveis no enquadramento. O detector usa também a escala 3D para reduzir erros quando o corpo gira de lado e tolera oclusões curtas dos punhos.
+
 ## Testes
 
 ```bash

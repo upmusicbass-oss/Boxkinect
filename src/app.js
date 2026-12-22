@@ -49,7 +49,7 @@ function setStatus(message, isError = false) {
 
 function point(landmarks, index) {
   const landmark = landmarks[index];
-  return landmark && (landmark.visibility ?? 1) >= 0.45 ? landmark : null;
+  return landmark && (landmark.visibility ?? 1) >= 0.3 ? landmark : null;
 }
 
 function drawPose(landmarks) {
@@ -166,6 +166,9 @@ async function createLandmarker(delegate) {
     baseOptions: { modelAssetPath: MODEL_URL, delegate },
     runningMode: 'VIDEO',
     numPoses: 1,
+    minPoseDetectionConfidence: 0.4,
+    minPosePresenceConfidence: 0.4,
+    minTrackingConfidence: 0.4,
   });
 }
 
@@ -240,7 +243,7 @@ async function startTraining() {
   preparePunchAudio();
   setStatus('Solicitando acesso à câmera…');
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } } });
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
     elements.video.srcObject = stream;
     await elements.video.play();
     elements.canvas.width = elements.video.videoWidth;
@@ -255,7 +258,7 @@ async function startTraining() {
     if (!stream) return;
     elements.guardIndicator.hidden = false;
     elements.guardIndicator.style.display = 'flex';
-    setStatus('Treino ativo em sensibilidade máxima. Qualquer avanço lateral ou em direção à câmera será contado.');
+    setStatus('Para melhor captura, deixe a câmera na altura do peito e a luz na sua frente; mantenha cabeça e punhos visíveis.');
     renderFrame();
   } catch (error) {
     stopTraining();

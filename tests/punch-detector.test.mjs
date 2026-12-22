@@ -113,6 +113,27 @@ test('a punch is counted once until the arm returns to guard', () => {
   assert.equal(punches.length <= 1, true);
 });
 
+test('simultaneous arm movement never counts twice in one frame', () => {
+  const detector = createPunchDetector();
+  const bothExtended = {
+    leftElbow: extended.leftElbow,
+    leftWrist: extended.leftWrist,
+    rightElbow: { x: 0.73, y: 0.3 },
+    rightWrist: { x: 0.84, y: 0.3 },
+  };
+  let timestamp = 0;
+  for (let frame = 0; frame < 10; frame += 1) {
+    run(detector, guard, timestamp);
+    timestamp += 33;
+  }
+
+  for (let frame = 1; frame <= 12; frame += 1) {
+    const punches = run(detector, interpolate(guard, bothExtended, frame / 12), timestamp);
+    assert.equal(punches.length <= 1, true);
+    timestamp += 33;
+  }
+});
+
 test('starting in a stationary extended pose does not count anything', () => {
   const detector = createPunchDetector();
   for (let frame = 0; frame < 100; frame += 1) {
@@ -194,6 +215,36 @@ test('both hands at the chin activate more sensitive guard calibration', () => {
     timestamp += 33;
   }
   assert.equal(punches.length, 1);
+});
+
+test('a jab remains detectable when the boxer turns side-on', () => {
+  const detector = createPunchDetector();
+  let timestamp = 0;
+  const updateProfile = (arms) => {
+    const pose = landmarks(arms, true);
+    pose[11].x = 0.48;
+    pose[12].x = 0.52;
+    const worldPose = pose.map(({ x, y, visibility }) => ({
+      x: 0.5 + (x - 0.5) * 1.5,
+      y: 0.35 + (y - 0.35) * 1.5,
+      z: 0,
+      visibility,
+    }));
+    return detector.update(pose, 0.04, timestamp, 'orthodox', worldPose);
+  };
+
+  for (let frame = 0; frame < 10; frame += 1) {
+    assert.deepEqual(updateProfile(guard), []);
+    timestamp += 33;
+  }
+
+  const punches = [];
+  for (let frame = 1; frame <= 12; frame += 1) {
+    punches.push(...updateProfile(interpolate(guard, chinJab, frame / 12)));
+    timestamp += 33;
+  }
+  assert.equal(punches.length, 1);
+  assert.equal(punches[0], 'jab');
 });
 
 test('a forward punch toward the camera is detected using 3D wrist movement', () => {
