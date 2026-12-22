@@ -1,70 +1,161 @@
 const LANDMARKS = {
+  nose: 0,
+  mouthLeft: 9,
+  mouthRight: 10,
   leftShoulder: 11,
   rightShoulder: 12,
   leftElbow: 13,
   rightElbow: 14,
   leftWrist: 15,
   rightWrist: 16,
+  leftHip: 23,
+  rightHip: 24,
 };
 
-const SMOOTHING = 0.65;
-const GUARD_FRAMES = 1;
+const GUARD_FRAMES = 2;
+const RECOVERY_FRAMES = 2;
 const PUNCH_COOLDOWN_MS = 180;
-const VISIBILITY_THRESHOLD = 0.3;
-const LANDMARK_GRACE_MS = 360;
+const VISIBILITY_THRESHOLD = 0.35;
+const LANDMARK_GRACE_MS = 380;
+const MIN_DT_SEC = 1 / 120;
+const MAX_DT_SEC = 0.25;
 
-function visiblePoint(landmarks, index) {
-  const landmark = landmarks[index];
-  return landmark && (landmark.visibility ?? 1) >= VISIBILITY_THRESHOLD ? landmark : null;
+// One-Euro filter tuned for normalized body-scale units:
+// low minCutoff eliminates guard jitter; beta opens up rapidly on fast strikes.
+const FILTER_MIN_CUTOFF = 1.6;
+const FILTER_BETA = 2.0;
+const FILTER_D_CUTOFF = 1.0;
+
+// Scale ratio between shoulder width and torso height (shoulder-to-hip) for side-on fallback.
+const SHOULDER_TO_TORSO_RATIO = 0.72;
+
+// Hysteresis for chin-guard detection prevents UI badge flickering.
+const CHIN_GUARD_ENTER_RATIO = 1.6;
+const CHIN_GUARD_EXIT_RATIO = 1.85;
+
+// Punch & recovery thresholds in body-scale units (shoulder widths).
+const GUARD_REARM_REACH_MARGIN = 0.22;
+const GUARD_REARM_REL_DIST = 0.32;
+const GUARD_RETRACT_MIN = 0.14;
+const GUARD_RETRACT_FRACTION = 0.45;
+const BASELINE_MAX_SPEED = 0.5;
+const BASELINE_MAX_TRAVEL = 0.055;
+const CHIN_BASELINE_MAX_TRAVEL = 0.05;
+const RECOVERY_MAX_SPEED = 0.95;
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
 }
 
-function distance(a, b) {
+function visiblePoint(landmarks, index, minVisibility = VISIBILITY_THRESHOLD) {
+  if (!landmarks) return null;
+  const landmark = landmarks[index];
+  if (!landmark) return null;
+  if (!Number.isFinite(landmark.x) || !Number.isFinite(landmark.y)) return null;
+  return (landmark.visibility ?? 1) >= minVisibility ? landmark : null;
+}
+
+function distance2d(a, b) {
   return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
-function wristTravelFromBaseline(wrist, baseline, shoulderWidth) {
-  return baseline ? distance(wrist, baseline) / shoulderWidth : 0;
-}
-
-function horizontalTravelAfterBaseline(wrist, baseline, shoulderWidth) {
-  return baseline ? Math.abs(wrist.x - baseline.x) / shoulderWidth : 0;
-}
-
 function distance3d(a, b) {
-  return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+  return Math.hypot(a.x - b.x, a.y - b.y, (a.z ?? 0) - (b.z ?? 0));
 }
 
-function angleAtElbow(shoulder, elbow, wrist) {
-  const a = Math.atan2(shoulder.y - elbow.y, shoulder.x - elbow.x);
-  const b = Math.atan2(wrist.y - elbow.y, wrist.x - elbow.x);
-  let degrees = Math.abs((a - b) * 180 / Math.PI);
-  if (degrees > 180) degrees = 360 - degrees;
-  return degrees;
+function angleAtElbow2d(shoulder, elbow, wrist) {
+  const ax = shoulder.x - elbow.x;
+  const ay = shoulder.y - elbow.y;
+  const bx = wrist.x - elbow.x;
+  const by = wrist.y - elbow.y;
+  const magnitude = Math.hypot(ax, ay) * Math.hypot(bx, by);
+  if (!magnitude) return 0;
+  return Math.acos(clamp((ax * bx + ay * by) / magnitude, -1, 1)) * 180 / Math.PI;
 }
 
 function angleAtElbow3d(shoulder, elbow, wrist) {
-  const a = [shoulder.x - elbow.x, shoulder.y - elbow.y, shoulder.z - elbow.z];
-  const b = [wrist.x - elbow.x, wrist.y - elbow.y, wrist.z - elbow.z];
-  const dot = a.reduce((sum, value, index) => sum + value * b[index], 0);
-  const magnitude = Math.hypot(...a) * Math.hypot(...b);
-  return magnitude ? Math.acos(Math.max(-1, Math.min(1, dot / magnitude))) * 180 / Math.PI : 0;
+  const ax = shoulder.x - elbow.x;
+  const ay = shoulder.y - elbow.y;
+  const az = (shoulder.z ?? 0) - (elbow.z ?? 0);
+  const bx = wrist.x - elbow.x;
+  const by = wrist.y - elbow.y;
+  const bz = (wrist.z ?? 0) - (elbow.z ?? 0);
+  const magnitude = Math.hypot(ax, ay, az) * Math.hypot(bx, by, bz);
+  if (!magnitude) return 0;
+  return Math.acos(clamp((ax * bx + ay * by + az * bz) / magnitude, -1, 1)) * 180 / Math.PI;
 }
 
-function smoothPoint(previous, current) {
-  if (!previous) return { x: current.x, y: current.y };
+function smoothingAlpha(dt, cutoff) {
+  const r = 2 * Math.PI * cutoff * dt;
+  return r / (r + 1);
+}
+
+function createScalarFilter(minCutoff = FILTER_MIN_CUTOFF, beta = FILTER_BETA, dCutoff = FILTER_D_CUTOFF) {
+  let value = null;
+  let derivative = 0;
+
   return {
-    x: previous.x + (current.x - previous.x) * SMOOTHING,
-    y: previous.y + (current.y - previous.y) * SMOOTHING,
+    filter(next, dt) {
+      if (!Number.isFinite(next)) return value;
+      if (value === null) {
+        value = next;
+        derivative = 0;
+        return value;
+      }
+      const safeDt = clamp(dt, MIN_DT_SEC, MAX_DT_SEC);
+      const rawDerivative = (next - value) / safeDt;
+      const dAlpha = smoothingAlpha(safeDt, dCutoff);
+      derivative += dAlpha * (rawDerivative - derivative);
+      const cutoff = minCutoff + beta * Math.abs(derivative);
+      const alpha = smoothingAlpha(safeDt, cutoff);
+      value += alpha * (next - value);
+      return value;
+    },
+    get current() {
+      return value;
+    },
+    reset() {
+      value = null;
+      derivative = 0;
+    },
   };
 }
 
-function smoothWorldPoint(previous, current) {
-  if (!current) return null;
-  const point = smoothPoint(previous, current);
-  point.z = previous?.z === undefined
-    ? current.z
-    : previous.z + (current.z - previous.z) * SMOOTHING;
-  return point;
+function createPointFilter(is3d = false) {
+  const fx = createScalarFilter();
+  const fy = createScalarFilter();
+  const fz = is3d ? createScalarFilter() : null;
+
+  return {
+    filter(point, dt) {
+      if (!point) return null;
+      const x = fx.filter(point.x, dt);
+      const y = fy.filter(point.y, dt);
+      if (is3d) {
+        const z = fz.filter(point.z ?? 0, dt);
+        return { x, y, z };
+      }
+      return { x, y };
+    },
+    reset() {
+      fx.reset();
+      fy.reset();
+      fz?.reset();
+    },
+  };
+}
+
+function torsoHeight(landmarks, is3d = false) {
+  const distFn = is3d ? distance3d : distance2d;
+  const segments = [];
+  const ls = visiblePoint(landmarks, LANDMARKS.leftShoulder);
+  const lh = visiblePoint(landmarks, LANDMARKS.leftHip);
+  if (ls && lh) segments.push(distFn(ls, lh));
+  const rs = visiblePoint(landmarks, LANDMARKS.rightShoulder);
+  const rh = visiblePoint(landmarks, LANDMARKS.rightHip);
+  if (rs && rh) segments.push(distFn(rs, rh));
+  if (!segments.length) return 0;
+  return segments.reduce((sum, v) => sum + v, 0) / segments.length;
 }
 
 function createArmState() {
@@ -72,207 +163,451 @@ function createArmState() {
     phase: 'seeking-guard',
     guardFrames: 0,
     recoveryFrames: 0,
-    reach: null,
-    wrist: null,
-    worldWrist: null,
-    angle: null,
-    guardReach: null,
-    guardWrist: null,
-    guardWorldWrist: null,
-    guardAngle: null,
+    chinGuard: false,
+    // Separate 2D and 3D filtered signals so coordinate spaces never jump mid-punch.
+    relWrist2dFilter: createPointFilter(false),
+    angle2dFilter: createScalarFilter(2.2, 0.08, 1.0),
+    relWrist3dFilter: createPointFilter(true),
+    angle3dFilter: createScalarFilter(2.2, 0.08, 1.0),
+    relWrist2d: null,
+    reach2d: null,
+    angle2d: null,
+    relWrist3d: null,
+    reach3d: null,
+    angle3d: null,
+    hasWorld: false,
+    // Guard baselines for both coordinate spaces.
+    guardRelWrist2d: null,
+    guardReach2d: null,
+    guardAngle2d: null,
+    guardRelWrist3d: null,
+    guardReach3d: null,
+    guardAngle3d: null,
+    // Peak extension reached during the current strike (for dynamic recovery).
+    peakReach2d: null,
+    peakReach3d: null,
+    speed: 0,
+    visibility: 0,
     lastPunch: -Infinity,
+    lastPunchKind: null,
     lastSeenAt: null,
+    lastUpdateAt: null,
   };
+}
+
+function snapshotBaseline(state) {
+  state.guardRelWrist2d = state.relWrist2d ? { ...state.relWrist2d } : null;
+  state.guardReach2d = state.reach2d;
+  state.guardAngle2d = state.angle2d;
+  if (state.hasWorld && state.relWrist3d) {
+    state.guardRelWrist3d = { ...state.relWrist3d };
+    state.guardReach3d = state.reach3d;
+    state.guardAngle3d = state.angle3d;
+  } else {
+    state.guardRelWrist3d = null;
+    state.guardReach3d = null;
+    state.guardAngle3d = null;
+  }
+  state.peakReach2d = state.reach2d;
+  state.peakReach3d = state.hasWorld ? state.reach3d : null;
+}
+
+function blendBaseline(state, alpha = 0.25) {
+  if (state.relWrist2d && state.guardRelWrist2d) {
+    state.guardRelWrist2d = {
+      x: state.guardRelWrist2d.x + (state.relWrist2d.x - state.guardRelWrist2d.x) * alpha,
+      y: state.guardRelWrist2d.y + (state.relWrist2d.y - state.guardRelWrist2d.y) * alpha,
+    };
+    state.guardReach2d += (state.reach2d - state.guardReach2d) * alpha;
+    state.guardAngle2d += (state.angle2d - state.guardAngle2d) * alpha;
+  }
+  if (state.hasWorld && state.relWrist3d) {
+    if (!state.guardRelWrist3d) {
+      state.guardRelWrist3d = { ...state.relWrist3d };
+      state.guardReach3d = state.reach3d;
+      state.guardAngle3d = state.angle3d;
+    } else {
+      state.guardRelWrist3d = {
+        x: state.guardRelWrist3d.x + (state.relWrist3d.x - state.guardRelWrist3d.x) * alpha,
+        y: state.guardRelWrist3d.y + (state.relWrist3d.y - state.guardRelWrist3d.y) * alpha,
+        z: state.guardRelWrist3d.z + (state.relWrist3d.z - state.guardRelWrist3d.z) * alpha,
+      };
+      state.guardReach3d += (state.reach3d - state.guardReach3d) * alpha;
+      state.guardAngle3d += (state.angle3d - state.guardAngle3d) * alpha;
+    }
+  }
+}
+
+function isPointNearGuard(relWrist, reach, angle, chinGuard) {
+  if (chinGuard) return true;
+  if (reach === null || angle === null) return false;
+  return reach < 1.15 && angle >= 25 && angle <= 166;
 }
 
 export function createPunchDetector() {
   const arms = { left: createArmState(), right: createArmState() };
   let chinGuardActive = false;
+  let lastPoseSeenAt = null;
+  let lastFrontalImageScale = 0;
+  let smoothWorldScale = 0;
+  let trackingQuality = 'lost';
 
   function reset() {
     Object.assign(arms, { left: createArmState(), right: createArmState() });
     chinGuardActive = false;
+    lastPoseSeenAt = null;
+    lastFrontalImageScale = 0;
+    smoothWorldScale = 0;
+    trackingQuality = 'lost';
   }
 
-  function update(landmarks, shoulderWidth, now, stance, worldLandmarks) {
-    if (!Number.isFinite(shoulderWidth) || shoulderWidth <= 0.02) {
-      chinGuardActive = false;
+  function handleMissing(now) {
+    if (lastPoseSeenAt !== null && now - lastPoseSeenAt > LANDMARK_GRACE_MS) {
+      reset();
+    } else {
+      trackingQuality = lastPoseSeenAt === null ? 'lost' : 'low';
+      arms.left.speed = 0;
+      arms.right.speed = 0;
+    }
+  }
+
+  function update(landmarks, shoulderWidth, now, stance = 'orthodox', worldLandmarks) {
+    if (!landmarks || !landmarks.length) {
+      handleMissing(now);
       return [];
     }
-    const punches = [];
-    const worldLeftShoulder = visiblePoint(worldLandmarks ?? [], LANDMARKS.leftShoulder);
-    const worldRightShoulder = visiblePoint(worldLandmarks ?? [], LANDMARKS.rightShoulder);
-    const worldShoulderWidth = worldLeftShoulder && worldRightShoulder
+
+    const leftShoulder = visiblePoint(landmarks, LANDMARKS.leftShoulder);
+    const rightShoulder = visiblePoint(landmarks, LANDMARKS.rightShoulder);
+    const rawImageShoulder = Number.isFinite(shoulderWidth) && shoulderWidth > 0
+      ? shoulderWidth
+      : (leftShoulder && rightShoulder ? distance2d(leftShoulder, rightShoulder) : 0);
+    const imageTorsoScale = torsoHeight(landmarks, false) * SHOULDER_TO_TORSO_RATIO;
+
+    // Maintain a frontal scale reference so turning side-on never blows up 2D ratios.
+    if (rawImageShoulder > 0.06 && (!imageTorsoScale || rawImageShoulder >= imageTorsoScale * 0.6)) {
+      lastFrontalImageScale = lastFrontalImageScale
+        ? lastFrontalImageScale + (rawImageShoulder - lastFrontalImageScale) * 0.12
+        : rawImageShoulder;
+    }
+
+    // Separate metric 3D world scale (never mixed with normalized 2D image coordinates).
+    const worldLeftShoulder = visiblePoint(worldLandmarks, LANDMARKS.leftShoulder);
+    const worldRightShoulder = visiblePoint(worldLandmarks, LANDMARKS.rightShoulder);
+    const rawWorldShoulder = worldLeftShoulder && worldRightShoulder
       ? distance3d(worldLeftShoulder, worldRightShoulder)
       : 0;
-    const movementScale = Math.max(shoulderWidth, worldShoulderWidth, 0.12);
-    const mouthLeft = visiblePoint(landmarks, 9);
-    const mouthRight = visiblePoint(landmarks, 10);
-    const leftWrist = visiblePoint(landmarks, LANDMARKS.leftWrist);
-    const rightWrist = visiblePoint(landmarks, LANDMARKS.rightWrist);
+    const worldTorsoScale = torsoHeight(worldLandmarks, true) * SHOULDER_TO_TORSO_RATIO;
+    const rawWorldScale = Math.max(rawWorldShoulder, worldTorsoScale);
+    if (rawWorldScale > 0.02) {
+      smoothWorldScale = smoothWorldScale
+        ? smoothWorldScale + (rawWorldScale - smoothWorldScale) * 0.1
+        : rawWorldScale;
+    }
+    const worldScale = smoothWorldScale > 0.02 ? smoothWorldScale : rawWorldScale;
+
+    const imageScale = Math.max(rawImageShoulder, imageTorsoScale, lastFrontalImageScale * 0.72, 0.12);
+    const hasValidScale = rawImageShoulder > 0.02 || imageTorsoScale > 0.02 || rawWorldScale > 0.02;
+    if (!Number.isFinite(imageScale) || !hasValidScale) {
+      handleMissing(now);
+      return [];
+    }
+
+    lastPoseSeenAt = now;
+
+    // Chin guard check using pure 2D image scale with hysteresis.
+    const mouthLeft = visiblePoint(landmarks, LANDMARKS.mouthLeft);
+    const mouthRight = visiblePoint(landmarks, LANDMARKS.mouthRight);
     const mouth = mouthLeft && mouthRight
       ? { x: (mouthLeft.x + mouthRight.x) / 2, y: (mouthLeft.y + mouthRight.y) / 2 }
-      : visiblePoint(landmarks, 0);
-    const bothHandsNearChin = Boolean(mouth && leftWrist && rightWrist
-      && distance(leftWrist, mouth) / movementScale <= 1.6
-      && distance(rightWrist, mouth) / movementScale <= 1.6);
+      : visiblePoint(landmarks, LANDMARKS.nose);
+    const leftWrist2d = visiblePoint(landmarks, LANDMARKS.leftWrist);
+    const rightWrist2d = visiblePoint(landmarks, LANDMARKS.rightWrist);
+    const chinThreshold = chinGuardActive ? CHIN_GUARD_EXIT_RATIO : CHIN_GUARD_ENTER_RATIO;
+    const bothHandsNearChin = Boolean(
+      mouth && leftWrist2d && rightWrist2d
+      && distance2d(leftWrist2d, mouth) / imageScale <= chinThreshold
+      && distance2d(rightWrist2d, mouth) / imageScale <= chinThreshold,
+    );
     chinGuardActive = bothHandsNearChin;
+
+    const leadSide = stance === 'orthodox' ? 'left' : 'right';
+    const candidates = [];
+    let trackedArms = 0;
+    let totalVisibility = 0;
 
     for (const side of ['left', 'right']) {
       const shoulder = visiblePoint(landmarks, LANDMARKS[`${side}Shoulder`]);
       const elbow = visiblePoint(landmarks, LANDMARKS[`${side}Elbow`]);
       const wrist = visiblePoint(landmarks, LANDMARKS[`${side}Wrist`]);
       const state = arms[side];
-      const worldShoulder = visiblePoint(worldLandmarks ?? [], LANDMARKS[`${side}Shoulder`]);
-      const worldElbow = visiblePoint(worldLandmarks ?? [], LANDMARKS[`${side}Elbow`]);
-      const worldWrist = visiblePoint(worldLandmarks ?? [], LANDMARKS[`${side}Wrist`]);
 
       if (!shoulder || !elbow || !wrist) {
         if (state.lastSeenAt === null || now - state.lastSeenAt > LANDMARK_GRACE_MS) {
           Object.assign(state, createArmState());
+        } else {
+          state.speed *= 0.7;
         }
         continue;
       }
+
       if (state.lastSeenAt !== null && now - state.lastSeenAt > LANDMARK_GRACE_MS) {
         Object.assign(state, createArmState());
       }
+
+      const dt = state.lastUpdateAt !== null
+        ? clamp((now - state.lastUpdateAt) / 1000, MIN_DT_SEC, MAX_DT_SEC)
+        : 1 / 30;
       state.lastSeenAt = now;
+      state.lastUpdateAt = now;
 
-      const useWorldCoordinates = (state.chinGuard || bothHandsNearChin)
-        && worldShoulderWidth
-        && worldShoulder
-        && worldElbow
-        && worldWrist;
-      const reach = useWorldCoordinates
-        ? distance3d(worldShoulder, worldWrist) / Math.max(worldShoulderWidth, 0.12)
-        : distance(shoulder, wrist) / movementScale;
-      const angle = useWorldCoordinates
-        ? angleAtElbow3d(worldShoulder, worldElbow, worldWrist)
-        : angleAtElbow(shoulder, elbow, wrist);
-      state.reach = state.reach === null
-        ? reach
-        : state.reach + (reach - state.reach) * SMOOTHING;
-      const previousWrist = state.wrist;
-      state.wrist = smoothPoint(state.wrist, wrist);
-      const wristStep = previousWrist ? distance(state.wrist, previousWrist) / movementScale : 0;
-      state.worldWrist = smoothWorldPoint(state.worldWrist, worldWrist);
-      state.angle = state.angle === null
-        ? angle
-        : state.angle + (angle - state.angle) * SMOOTHING;
+      const avgVis = ((shoulder.visibility ?? 1) + (elbow.visibility ?? 1) + (wrist.visibility ?? 1)) / 3;
+      state.visibility = avgVis;
+      trackedArms += 1;
+      totalVisibility += avgVis;
 
-      const inGuard = (bothHandsNearChin
-        || (state.reach < 1.25 && state.angle >= 25 && state.angle <= 170));
+      // Shoulder-relative 2D coordinates cancel out footwork, bobbing, and body translation.
+      const prevRel2d = state.relWrist2d;
+      const rawRel2d = {
+        x: (wrist.x - shoulder.x) / imageScale,
+        y: (wrist.y - shoulder.y) / imageScale,
+      };
+      state.relWrist2d = state.relWrist2dFilter.filter(rawRel2d, dt);
+      state.reach2d = Math.hypot(state.relWrist2d.x, state.relWrist2d.y);
+      state.angle2d = state.angle2dFilter.filter(angleAtElbow2d(shoulder, elbow, wrist), dt);
+
+      const speed2d = prevRel2d ? distance2d(state.relWrist2d, prevRel2d) / dt : 0;
+
+      // Shoulder-relative 3D world coordinates when valid.
+      const worldShoulder = visiblePoint(worldLandmarks, LANDMARKS[`${side}Shoulder`]);
+      const worldElbow = visiblePoint(worldLandmarks, LANDMARKS[`${side}Elbow`]);
+      const worldWrist = visiblePoint(worldLandmarks, LANDMARKS[`${side}Wrist`]);
+      const hasWorld = Boolean(worldScale > 0.02 && worldShoulder && worldElbow && worldWrist);
+      const prevRel3d = state.hasWorld ? state.relWrist3d : null;
+      state.hasWorld = hasWorld;
+
+      let speed3d = 0;
+      if (hasWorld) {
+        const rawRel3d = {
+          x: (worldWrist.x - worldShoulder.x) / worldScale,
+          y: (worldWrist.y - worldShoulder.y) / worldScale,
+          z: ((worldWrist.z ?? 0) - (worldShoulder.z ?? 0)) / worldScale,
+        };
+        state.relWrist3d = state.relWrist3dFilter.filter(rawRel3d, dt);
+        state.reach3d = Math.hypot(state.relWrist3d.x, state.relWrist3d.y, state.relWrist3d.z);
+        state.angle3d = state.angle3dFilter.filter(angleAtElbow3d(worldShoulder, worldElbow, worldWrist), dt);
+        speed3d = prevRel3d ? distance3d(state.relWrist3d, prevRel3d) / dt : 0;
+      } else {
+        state.relWrist3d = null;
+        state.reach3d = null;
+        state.angle3d = null;
+        state.relWrist3dFilter.reset();
+        state.angle3dFilter.reset();
+      }
+
+      const speed = Math.max(speed2d, speed3d);
+      state.speed = speed;
+
+      const activeReach = hasWorld ? state.reach3d : state.reach2d;
+      const activeAngle = hasWorld ? state.angle3d : state.angle2d;
+      const inGuard = isPointNearGuard(
+        hasWorld ? state.relWrist3d : state.relWrist2d,
+        activeReach,
+        activeAngle,
+        bothHandsNearChin,
+      );
+
       if (state.phase === 'seeking-guard') {
         state.guardFrames = inGuard ? state.guardFrames + 1 : 0;
         if (state.guardFrames >= GUARD_FRAMES) {
           state.phase = 'armed';
           state.chinGuard = bothHandsNearChin;
-          state.guardReach = state.reach;
-          state.guardWrist = { ...state.wrist };
-          state.guardWorldWrist = state.worldWrist && { ...state.worldWrist };
-          state.guardAngle = state.angle;
+          snapshotBaseline(state);
         }
         continue;
       }
 
       if (state.phase === 'recovering') {
+        // Track peak extension reached during the punch so recovery works even if the boxer steps away.
+        if (state.reach2d !== null) {
+          state.peakReach2d = Math.max(state.peakReach2d ?? state.reach2d, state.reach2d);
+        }
+        if (hasWorld && state.reach3d !== null) {
+          state.peakReach3d = Math.max(state.peakReach3d ?? state.reach3d, state.reach3d);
+        }
+
         if (now - state.lastPunch < PUNCH_COOLDOWN_MS) {
           state.recoveryFrames = 0;
           continue;
         }
-        const returnedToGuard = inGuard
-          && state.reach <= state.guardReach + 0.16
-          && distance(state.wrist, state.guardWrist) / movementScale < 0.28;
+
+        const relDist2d = state.guardRelWrist2d ? distance2d(state.relWrist2d, state.guardRelWrist2d) : Infinity;
+        const relDist3d = hasWorld && state.guardRelWrist3d
+          ? distance3d(state.relWrist3d, state.guardRelWrist3d)
+          : Infinity;
+        const nearBaseline = Math.min(relDist2d, relDist3d) < GUARD_REARM_REL_DIST
+          && activeReach <= (hasWorld && state.guardReach3d !== null ? state.guardReach3d : state.guardReach2d) + GUARD_REARM_REACH_MARGIN;
+
+        const guardBaseReach = hasWorld && state.guardReach3d !== null ? state.guardReach3d : state.guardReach2d;
+        const peakReach = hasWorld && state.peakReach3d !== null ? state.peakReach3d : state.peakReach2d;
+        const extension = Math.max(0, (peakReach ?? activeReach) - (guardBaseReach ?? activeReach));
+        const retracted = (peakReach ?? activeReach) - activeReach;
+        const retractedEnough = extension >= 0.08
+          && retracted >= Math.max(GUARD_RETRACT_MIN, extension * GUARD_RETRACT_FRACTION);
+
+        const returnedToGuard = ((nearBaseline && inGuard)
+          || (retractedEnough && inGuard))
+          && speed <= RECOVERY_MAX_SPEED;
+
         state.recoveryFrames = returnedToGuard ? state.recoveryFrames + 1 : 0;
-        if (state.recoveryFrames >= GUARD_FRAMES) {
+        if (state.recoveryFrames >= RECOVERY_FRAMES) {
           state.phase = 'armed';
           state.chinGuard = bothHandsNearChin;
-          state.guardReach = state.reach;
-          state.guardWrist = { ...state.wrist };
-          state.guardWorldWrist = state.worldWrist && { ...state.worldWrist };
-          state.guardAngle = state.angle;
+          snapshotBaseline(state);
         }
         continue;
       }
 
-      if (state.phase === 'armed') {
-        const armedWorldTravel = state.worldWrist && state.guardWorldWrist && worldShoulderWidth
-          ? distance3d(state.worldWrist, state.guardWorldWrist) / worldShoulderWidth
-          : 0;
-        const armedDepthTravel = state.worldWrist && state.guardWorldWrist && worldShoulderWidth
-          ? Math.abs(state.worldWrist.z - state.guardWorldWrist.z) / worldShoulderWidth
-          : 0;
-        const armedHorizontalTravel = horizontalTravelAfterBaseline(state.wrist, state.guardWrist, movementScale);
-        const scaledArmedWristTravel = wristTravelFromBaseline(state.wrist, state.guardWrist, movementScale);
-        if (!state.chinGuard && scaledArmedWristTravel >= 0.055 && armedHorizontalTravel >= 0.04) {
-          if (!punches.length) punches.push('hook');
-          state.phase = 'recovering';
-          state.lastPunch = now;
-          continue;
-        }
-        if (state.chinGuard && bothHandsNearChin
-          && wristStep < 0.018
-          && wristTravelFromBaseline(state.wrist, state.guardWrist, movementScale) < 0.05
-          && armedWorldTravel < 0.06
-          && armedDepthTravel < 0.04) {
-          state.guardReach = state.reach;
-          state.guardWrist = { ...state.wrist };
-          state.guardWorldWrist = state.worldWrist && { ...state.worldWrist };
-          state.guardAngle = state.angle;
-          continue;
-        }
-        if (!state.chinGuard && inGuard
-          && wristTravelFromBaseline(state.wrist, state.guardWrist, movementScale) < 0.05
-          && Math.abs(state.reach - state.guardReach) < 0.03
-          && horizontalTravelAfterBaseline(state.wrist, state.guardWrist, movementScale) < 0.08) {
-          state.guardReach = state.reach;
-          state.guardWrist = { ...state.wrist };
-          state.guardAngle = state.angle;
-          continue;
-        }
+      // Phase === 'armed'
+      if (bothHandsNearChin && !state.chinGuard) {
+        state.chinGuard = true;
+      }
+
+      const useWorldBaseline = hasWorld && state.guardRelWrist3d !== null && state.guardReach3d !== null;
+      const travel2d = state.guardRelWrist2d ? distance2d(state.relWrist2d, state.guardRelWrist2d) : 0;
+      const horiz2d = state.guardRelWrist2d ? Math.abs(state.relWrist2d.x - state.guardRelWrist2d.x) : 0;
+      const vert2d = state.guardRelWrist2d ? Math.abs(state.relWrist2d.y - state.guardRelWrist2d.y) : 0;
+      const reachDelta2d = state.guardReach2d !== null ? state.reach2d - state.guardReach2d : 0;
+      const angleDelta2d = state.guardAngle2d !== null ? state.angle2d - state.guardAngle2d : 0;
+
+      const travel3d = useWorldBaseline ? distance3d(state.relWrist3d, state.guardRelWrist3d) : 0;
+      const horiz3d = useWorldBaseline ? Math.abs(state.relWrist3d.x - state.guardRelWrist3d.x) : 0;
+      const vert3d = useWorldBaseline ? Math.abs(state.relWrist3d.y - state.guardRelWrist3d.y) : 0;
+      const depthForward3d = useWorldBaseline ? -(state.relWrist3d.z - state.guardRelWrist3d.z) : 0;
+      const depthAbs3d = useWorldBaseline ? Math.abs(state.relWrist3d.z - state.guardRelWrist3d.z) : 0;
+      const reachDelta3d = useWorldBaseline ? state.reach3d - state.guardReach3d : 0;
+      const angleDelta3d = useWorldBaseline ? state.angle3d - state.guardAngle3d : 0;
+
+      const primaryTravel = useWorldBaseline ? Math.max(travel3d, travel2d * 0.9) : travel2d;
+      const primaryReachDelta = useWorldBaseline ? reachDelta3d : reachDelta2d;
+      const primaryAngleDelta = useWorldBaseline ? angleDelta3d : angleDelta2d;
+      const primaryAngle = useWorldBaseline ? state.angle3d : state.angle2d;
+      const primaryHoriz = useWorldBaseline ? Math.max(horiz3d, horiz2d * 0.85) : horiz2d;
+      const primaryVert = useWorldBaseline ? Math.max(vert3d, vert2d * 0.85) : vert2d;
+
+      // Adapt baseline slowly only while the hand is quiet in guard.
+      const maxBaselineTravel = state.chinGuard ? CHIN_BASELINE_MAX_TRAVEL : BASELINE_MAX_TRAVEL;
+      if (inGuard && speed < BASELINE_MAX_SPEED && primaryTravel < maxBaselineTravel && depthAbs3d < 0.04) {
+        blendBaseline(state, 0.35);
+        continue;
       }
 
       if (now - state.lastPunch < PUNCH_COOLDOWN_MS) continue;
 
-      const reachChange = state.reach - state.guardReach;
-      const wristTravel = distance(state.wrist, state.guardWrist) / movementScale;
-      const horizontalTravel = Math.abs(state.wrist.x - state.guardWrist.x) / movementScale;
-      const worldTravel = state.worldWrist && state.guardWorldWrist && worldShoulderWidth
-        ? distance3d(state.worldWrist, state.guardWorldWrist) / worldShoulderWidth
-        : 0;
-      const depthTravel = state.worldWrist && state.guardWorldWrist && worldShoulderWidth
-        ? Math.abs(state.worldWrist.z - state.guardWorldWrist.z) / worldShoulderWidth
-        : 0;
+      const minTravel = state.chinGuard ? 0.085 : 0.1;
+      const minReach = state.chinGuard ? 0.055 : 0.07;
+      const minDepthForward = 0.06;
+
+      const isExtending = primaryReachDelta >= 0.03 && primaryAngleDelta >= 12;
+      const forwardThrust = useWorldBaseline && depthForward3d >= minDepthForward && travel3d >= 0.07;
+      const extensionStrike = primaryReachDelta >= minReach && (primaryTravel >= minTravel * 0.85 || primaryAngleDelta >= 16);
+      const lateralArcStrike = !isExtending
+        && primaryTravel >= 0.14
+        && (primaryHoriz >= 0.075 || primaryVert >= 0.09)
+        && primaryReachDelta < 0.04
+        && primaryAngle >= 30 && primaryAngle <= 130
+        && speed >= 0.55;
+
+      if (!forwardThrust && !extensionStrike && !lateralArcStrike) {
+        continue;
+      }
+
+      // Classify straight (jab/cross) vs curved lateral (hook).
+      const straightSignal = forwardThrust
+        || primaryReachDelta >= 0.07
+        || primaryAngle >= 115
+        || primaryAngleDelta >= 18;
+      const hookSignal = !forwardThrust
+        && !straightSignal
+        && primaryAngle >= 30
+        && primaryAngle <= 130
+        && primaryReachDelta < 0.04
+        && (primaryHoriz >= 0.06 || primaryVert >= 0.08);
+
       let kind = null;
-      if (state.chinGuard) {
-        const movementDetected = wristTravel >= 0.07 || worldTravel >= 0.06 || state.angle - state.guardAngle >= 8;
-        const strikeDetected = reachChange >= 0.015 || wristTravel >= 0.08 || worldTravel >= 0.06;
-        if (movementDetected && strikeDetected) {
-          if (reachChange >= 0.02 || state.angle >= 105 || state.angle - state.guardAngle >= 12 || depthTravel >= 0.04) {
-            const leadSide = stance === 'orthodox' ? 'left' : 'right';
-            kind = side === leadSide ? 'jab' : 'cross';
-          } else if (state.angle >= 35 && state.angle <= 155 && (horizontalTravel >= 0.04 || wristTravel >= 0.08 || depthTravel >= 0.04)) {
-            kind = 'hook';
-          }
-        }
-      } else if (reachChange >= 0.015 || state.angle >= 115) {
-        const leadSide = stance === 'orthodox' ? 'left' : 'right';
-        kind = side === leadSide ? 'jab' : 'cross';
-      } else if (horizontalTravel >= 0.04 && wristTravel >= 0.055) {
+      if (hookSignal) {
         kind = 'hook';
-      } else if (wristTravel >= 0.055 || worldTravel >= 0.045 || depthTravel >= 0.035) {
-        kind = side === (stance === 'orthodox' ? 'left' : 'right') ? 'jab' : 'cross';
+      } else if (straightSignal) {
+        kind = side === leadSide ? 'jab' : 'cross';
+      } else if (lateralArcStrike) {
+        kind = 'hook';
       }
 
       if (kind) {
-        if (!punches.length) punches.push(kind);
-        state.phase = 'recovering';
-        state.lastPunch = now;
+        const score = primaryTravel + Math.max(0, primaryReachDelta) * 1.4 + Math.max(0, depthForward3d) * 1.5;
+        candidates.push({ side, kind, score });
       }
     }
 
-    return punches;
+    // Update overall tracking quality summary for UI feedback.
+    if (trackedArms === 0) {
+      trackingQuality = 'low';
+    } else {
+      const meanVis = totalVisibility / trackedArms;
+      if (trackedArms === 2 && meanVis >= 0.72 && imageScale >= 0.11) {
+        trackingQuality = 'good';
+      } else if (meanVis >= 0.5 && imageScale >= 0.08) {
+        trackingQuality = 'fair';
+      } else {
+        trackingQuality = 'low';
+      }
+    }
+
+    if (!candidates.length) return [];
+
+    // When both arms cross thresholds in the same frame, award the strongest strike.
+    candidates.sort((a, b) => b.score - a.score);
+    const winner = candidates[0];
+    for (const candidate of candidates) {
+      const armState = arms[candidate.side];
+      armState.phase = 'recovering';
+      armState.recoveryFrames = 0;
+      armState.lastPunch = now;
+      armState.lastPunchKind = candidate.kind;
+      armState.peakReach2d = armState.reach2d;
+      armState.peakReach3d = armState.hasWorld ? armState.reach3d : null;
+    }
+
+    return [winner.kind];
   }
 
-  return { update, reset, isChinGuardActive: () => chinGuardActive };
+  function getState() {
+    return {
+      chinGuardActive,
+      trackingQuality,
+      arms: {
+        left: {
+          phase: arms.left.phase,
+          speed: arms.left.speed,
+          visibility: arms.left.visibility,
+          lastPunch: arms.left.lastPunch,
+          lastPunchKind: arms.left.lastPunchKind,
+        },
+        right: {
+          phase: arms.right.phase,
+          speed: arms.right.speed,
+          visibility: arms.right.visibility,
+          lastPunch: arms.right.lastPunch,
+          lastPunchKind: arms.right.lastPunchKind,
+        },
+      },
+    };
+  }
+
+  return {
+    update,
+    reset,
+    isChinGuardActive: () => chinGuardActive,
+    getState,
+  };
 }

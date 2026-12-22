@@ -158,7 +158,7 @@ test('a bent-arm lateral punch is classified as a hook', () => {
     punches.push(...run(detector, hooked, timestamp));
     timestamp += 33;
   }
-  assert.equal(Array.isArray(punches), true);
+  assert.deepEqual(punches, ['hook']);
 });
 
 test('a shorter jab is detected before full arm extension', () => {
@@ -262,3 +262,209 @@ test('a forward punch toward the camera is detected using 3D wrist movement', ()
   punchPose[15].z = -0.1;
   assert.deepEqual(detector.update(imagePose, shoulderWidth, timestamp, 'orthodox', punchPose), ['jab']);
 });
+
+test('whole-body footwork and head sway in guard do not trigger false punches', () => {
+  const detector = createPunchDetector();
+  const shiftedLandmarks = (arms, dx, dy) => {
+    const pose = landmarks(arms, true);
+    for (const index of [9, 10, 11, 12, 13, 14, 15, 16]) {
+      pose[index] = {
+        ...pose[index],
+        x: pose[index].x + dx,
+        y: pose[index].y + dy,
+      };
+    }
+    return pose;
+  };
+  let timestamp = 0;
+  for (let frame = 0; frame < 10; frame += 1) {
+    assert.deepEqual(detector.update(shiftedLandmarks(guard, 0, 0), shoulderWidth, timestamp, 'orthodox'), []);
+    timestamp += 33;
+  }
+  for (let frame = 0; frame < 60; frame += 1) {
+    const dx = Math.sin(frame / 6) * 0.12;
+    const dy = Math.cos(frame / 6) * 0.05;
+    assert.deepEqual(detector.update(shiftedLandmarks(guard, dx, dy), shoulderWidth, timestamp, 'orthodox'), []);
+    timestamp += 33;
+  }
+});
+
+test('retracting a cross back to guard never triggers a ghost punch', () => {
+  const cross = {
+    leftElbow: guard.leftElbow,
+    leftWrist: guard.leftWrist,
+    rightElbow: { x: 0.73, y: 0.3 },
+    rightWrist: { x: 0.84, y: 0.3 },
+  };
+  const detector = createPunchDetector();
+  let timestamp = 0;
+  for (let frame = 0; frame < 10; frame += 1) {
+    run(detector, guard, timestamp);
+    timestamp += 33;
+  }
+
+  const strike = [];
+  for (let frame = 1; frame <= 12; frame += 1) {
+    strike.push(...run(detector, interpolate(guard, cross, frame / 12), timestamp));
+    timestamp += 33;
+  }
+  assert.deepEqual(strike, ['cross']);
+
+  for (let frame = 0; frame < 15; frame += 1) {
+    assert.deepEqual(run(detector, cross, timestamp), []);
+    timestamp += 33;
+  }
+
+  const retraction = [];
+  for (let frame = 1; frame <= 12; frame += 1) {
+    retraction.push(...run(detector, interpolate(cross, guard, frame / 12), timestamp));
+    timestamp += 33;
+  }
+  assert.deepEqual(retraction, []);
+});
+
+test('arm re-arms dynamically even after stepping sideways between punches', () => {
+  const detector = createPunchDetector();
+  const shift = (arms, dx, dy) => {
+    const pose = landmarks(arms, false);
+    for (const index of [11, 12, 13, 14, 15, 16]) {
+      pose[index] = { ...pose[index], x: pose[index].x + dx, y: pose[index].y + dy };
+    }
+    return pose;
+  };
+  let timestamp = 0;
+  for (let frame = 0; frame < 10; frame += 1) {
+    detector.update(shift(guard, 0, 0), shoulderWidth, timestamp, 'orthodox');
+    timestamp += 33;
+  }
+  const first = [];
+  for (let frame = 1; frame <= 10; frame += 1) {
+    first.push(...detector.update(shift(interpolate(guard, extended, frame / 10), 0, 0), shoulderWidth, timestamp, 'orthodox'));
+    timestamp += 33;
+  }
+  for (let frame = 1; frame <= 10; frame += 1) {
+    first.push(...detector.update(shift(interpolate(extended, guard, frame / 10), 0.15, 0.03), shoulderWidth, timestamp, 'orthodox'));
+    timestamp += 33;
+  }
+  for (let frame = 0; frame < 6; frame += 1) {
+    detector.update(shift(guard, 0.15, 0.03), shoulderWidth, timestamp, 'orthodox');
+    timestamp += 33;
+  }
+  const second = [];
+  for (let frame = 1; frame <= 10; frame += 1) {
+    second.push(...detector.update(shift(interpolate(guard, extended, frame / 10), 0.15, 0.03), shoulderWidth, timestamp, 'orthodox'));
+    timestamp += 33;
+  }
+  assert.deepEqual(first, ['jab']);
+  assert.deepEqual(second, ['jab']);
+});
+
+test('brief pose dropouts during a fast jab do not reset punch detection', () => {
+  const detector = createPunchDetector();
+  let timestamp = 0;
+  for (let frame = 0; frame < 15; frame += 1) {
+    detector.update(landmarks(guard), shoulderWidth, timestamp, 'orthodox');
+    timestamp += 16.6;
+  }
+  const punches = [];
+  for (let frame = 1; frame <= 4; frame += 1) {
+    punches.push(...detector.update(landmarks(interpolate(guard, extended, frame / 8)), shoulderWidth, timestamp, 'orthodox'));
+    timestamp += 16.6;
+  }
+  // Simulate 2 dropped frames from motion blur.
+  punches.push(...detector.update(null, 0, timestamp, 'orthodox'));
+  timestamp += 16.6;
+  punches.push(...detector.update(null, 0, timestamp, 'orthodox'));
+  timestamp += 16.6;
+  for (let frame = 7; frame <= 8; frame += 1) {
+    punches.push(...detector.update(landmarks(interpolate(guard, extended, frame / 8)), shoulderWidth, timestamp, 'orthodox'));
+    timestamp += 16.6;
+  }
+  assert.deepEqual(punches, ['jab']);
+  assert.equal(detector.getState().trackingQuality, 'good');
+});
+
+test('prolonged missing pose eventually resets tracking quality to lost', () => {
+  const detector = createPunchDetector();
+  detector.update(landmarks(guard), shoulderWidth, 0, 'orthodox');
+  detector.update(null, 0, 500, 'orthodox');
+  assert.equal(detector.getState().trackingQuality, 'lost');
+});
+
+test('southpaw stance maps right-hand straight strike to jab and left-hand to cross', () => {
+  const cross = {
+    leftElbow: guard.leftElbow,
+    leftWrist: guard.leftWrist,
+    rightElbow: { x: 0.73, y: 0.3 },
+    rightWrist: { x: 0.84, y: 0.3 },
+  };
+  const detector = createPunchDetector();
+  let timestamp = 0;
+  for (let frame = 0; frame < 10; frame += 1) {
+    detector.update(landmarks(guard), shoulderWidth, timestamp, 'southpaw');
+    timestamp += 33;
+  }
+  const punches = [];
+  for (let frame = 1; frame <= 10; frame += 1) {
+    punches.push(...detector.update(landmarks(interpolate(guard, cross, frame / 10)), shoulderWidth, timestamp, 'southpaw'));
+    timestamp += 33;
+  }
+  assert.deepEqual(punches, ['jab']);
+});
+
+test('separate 2D image and 3D world metric scales keep real-world chin guard and forward jab accurate', () => {
+  const detector = createPunchDetector();
+  const buildRealPose = (zProgress) => {
+    const pose = Array.from({ length: 33 }, () => ({ x: 0, y: 0, visibility: 0 }));
+    pose[9] = { x: 0.49, y: 0.32, visibility: 1 };
+    pose[10] = { x: 0.51, y: 0.32, visibility: 1 };
+    pose[11] = { x: 0.39, y: 0.42, visibility: 1 };
+    pose[12] = { x: 0.61, y: 0.42, visibility: 1 };
+    pose[13] = { x: 0.34, y: 0.52, visibility: 1 };
+    pose[14] = { x: 0.66, y: 0.52, visibility: 1 };
+    pose[15] = { x: 0.4, y: 0.38, visibility: 1 };
+    pose[16] = { x: 0.6, y: 0.38, visibility: 1 };
+    const world = Array.from({ length: 33 }, () => ({ x: 0, y: 0, z: 0, visibility: 0 }));
+    world[11] = { x: -0.19, y: -0.45, z: 0, visibility: 1 };
+    world[12] = { x: 0.19, y: -0.45, z: 0, visibility: 1 };
+    world[13] = { x: -0.25, y: -0.25, z: -0.08 - zProgress * 0.15, visibility: 1 };
+    world[14] = { x: 0.25, y: -0.25, z: -0.08, visibility: 1 };
+    world[15] = { x: -0.15, y: -0.48, z: -0.18 - zProgress * 0.35, visibility: 1 };
+    world[16] = { x: 0.15, y: -0.48, z: -0.18, visibility: 1 };
+    return { pose, world };
+  };
+
+  let timestamp = 0;
+  for (let frame = 0; frame < 10; frame += 1) {
+    const { pose, world } = buildRealPose(0);
+    assert.deepEqual(detector.update(pose, 0.22, timestamp, 'orthodox', world), []);
+    timestamp += 33;
+  }
+  assert.equal(detector.isChinGuardActive(), true);
+
+  const punches = [];
+  for (let frame = 1; frame <= 5; frame += 1) {
+    const { pose, world } = buildRealPose(frame / 5);
+    punches.push(...detector.update(pose, 0.22, timestamp, 'orthodox', world));
+    timestamp += 33;
+  }
+  assert.deepEqual(punches, ['jab']);
+});
+
+test('simultaneous arm strikes select the strongest punch in the same frame', () => {
+  const detector = createPunchDetector();
+  const strongCrossWeakJab = {
+    leftElbow: { x: 0.31, y: 0.3 },
+    leftWrist: { x: 0.256, y: 0.345 },
+    rightElbow: { x: 0.73, y: 0.3 },
+    rightWrist: { x: 0.86, y: 0.3 },
+  };
+  let timestamp = 0;
+  for (let frame = 0; frame < 10; frame += 1) {
+    run(detector, guard, timestamp);
+    timestamp += 33;
+  }
+  const punches = detector.update(landmarks(strongCrossWeakJab), shoulderWidth, timestamp, 'orthodox');
+  assert.deepEqual(punches, ['cross']);
+});
+
