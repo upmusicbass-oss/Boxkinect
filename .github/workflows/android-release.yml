@@ -1,0 +1,56 @@
+name: Build & Release Android APK
+
+on:
+  push:
+    tags:
+      - 'android-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. android-v1.0.0)'
+        required: true
+        default: 'android-v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Run unit tests and build release APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk "Boxkinect-${RELEASE_TAG#android-}.apk"
+          gh release create "$RELEASE_TAG" "Boxkinect-${RELEASE_TAG#android-}.apk" \
+            --title "Boxkinect Android ${RELEASE_TAG#android-}" \
+            --notes "Aplicativo nativo Boxkinect para Android (Kotlin + Jetpack Compose + CameraX + MediaPipe Pose Landmarker).
+
+          ### Recursos
+          - Processamento 100% local e offline com aceleração GPU (e fallback automático para CPU)
+          - Dois modelos inclusos: **Preciso (Full)** e **Rápido (Lite)**
+          - Detecção de Jab, Direto e Gancho com filtro One-Euro, escala 2D/3D e seletor de **Sensibilidade**
+          - Troca de câmera (Frontal/Traseira), FPS ao vivo, tela sempre acesa no treino e som sintetizado nativo
+
+          ### Instalação
+          1. Baixe o arquivo \`.apk\` abaixo no seu Android (Android 7.0+ / API 24+).
+          2. Abra o arquivo e autorize a instalação de fontes desconhecidas se solicitado.
+          3. Permita o acesso à câmera ao tocar em **Iniciar treino**."
