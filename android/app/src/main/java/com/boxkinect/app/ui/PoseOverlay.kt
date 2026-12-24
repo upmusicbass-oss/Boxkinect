@@ -31,12 +31,12 @@ data class OverlaySnapshot(
 
 @Composable
 fun PoseOverlayCanvas(
-    snapshot: OverlaySnapshot?,
+    snapshotProvider: () -> OverlaySnapshot?,
     mirrorHorizontally: Boolean,
     modifier: Modifier = Modifier,
 ) {
     Canvas(modifier = modifier) {
-        val data = snapshot ?: return@Canvas
+        val data = snapshotProvider() ?: return@Canvas
         val landmarks = data.landmarks ?: return@Canvas
         if (data.imageWidth <= 0 || data.imageHeight <= 0) return@Canvas
 

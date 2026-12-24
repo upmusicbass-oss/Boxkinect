@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.SystemClock
+import android.util.Range
 import android.util.Size
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -166,24 +167,36 @@ fun BoxkinectScreen(
 
     var liveFps by remember { mutableIntStateOf(0) }
     var activeDelegateLabel by remember { mutableStateOf(computeDelegate.badge) }
-    var overlaySnapshot by remember { mutableStateOf<OverlaySnapshot?>(null) }
+    // Read lazily inside PoseOverlayCanvas so per-frame updates skip recomposing BoxkinectScreen.
+    val overlaySnapshotState = remember { mutableStateOf<OverlaySnapshot?>(null) }
+    var guardBadgeText by remember { mutableStateOf("BUSCANDO POSE") }
+    var guardBadgeIsGuarded by remember { mutableStateOf(false) }
+    var guardBadgeIsLow by remember { mutableStateOf(true) }
 
+    val overlayLock = remember { Any() }
     val smoothedLandmarks = remember { HashMap<Int, PosePoint>() }
     val leftTrail = remember { ArrayDeque<Offset>() }
     val rightTrail = remember { ArrayDeque<Offset>() }
 
     val activeStanceRef = remember { mutableStateOf(stance) }
+    val activeSensitivityRef = remember { mutableStateOf(sensitivity) }
     val activeSoundRef = remember { mutableStateOf(soundEnabled) }
     val activeTrainingRef = remember { mutableStateOf(isTraining) }
     activeStanceRef.value = stance
+    activeSensitivityRef.value = sensitivity
     activeSoundRef.value = soundEnabled
     activeTrainingRef.value = isTraining
 
     fun clearOverlayBuffers() {
-        smoothedLandmarks.clear()
-        leftTrail.clear()
-        rightTrail.clear()
-        overlaySnapshot = null
+        synchronized(overlayLock) {
+            smoothedLandmarks.clear()
+            leftTrail.clear()
+            rightTrail.clear()
+        }
+        overlaySnapshotState.value = null
+        guardBadgeText = "BUSCANDO POSE"
+        guardBadgeIsGuarded = false
+        guardBadgeIsLow = true
     }
 
     fun smoothLandmarksForOverlay(raw: List<PosePoint>?): List<PosePoint>? {
@@ -231,17 +244,69 @@ fun BoxkinectScreen(
         PoseLandmarkerHelper(
             context = context,
             onResult = { frame: PoseFrameResult ->
-                mainExecutor.execute {
-                    if (!activeTrainingRef.value) return@execute
-                    val punches = synchronized(detector) {
-                        detector.update(
-                            landmarks = frame.landmarks,
-                            nowMs = frame.timestampMs,
-                            stance = activeStanceRef.value,
-                            worldLandmarks = frame.worldLandmarks,
+                if (!activeTrainingRef.value) return@PoseLandmarkerHelper
+
+                // Run punch detector math and overlay smoothing off the main UI thread.
+                val (punches, detState) = synchronized(detector) {
+                    val detected = detector.update(
+                        landmarks = frame.landmarks,
+                        nowMs = frame.timestampMs,
+                        stance = activeStanceRef.value,
+                        worldLandmarks = frame.worldLandmarks,
+                    )
+                    detected to detector.getState()
+                }
+
+                if (punches.isNotEmpty() && activeSoundRef.value) {
+                    for (punch in punches) {
+                        soundPlayer.play(punch)
+                    }
+                }
+
+                val nextSnapshot = synchronized(overlayLock) {
+                    val smoothed = smoothLandmarksForOverlay(frame.landmarks)
+                    if (smoothed == null && detState.trackingQuality == TrackingQuality.LOST) {
+                        leftTrail.clear()
+                        rightTrail.clear()
+                        null
+                    } else {
+                        pushTrail(leftTrail, smoothed?.getOrNull(PoseLandmarkIndex.LEFT_WRIST))
+                        pushTrail(rightTrail, smoothed?.getOrNull(PoseLandmarkIndex.RIGHT_WRIST))
+                        OverlaySnapshot(
+                            landmarks = smoothed,
+                            leftTrail = leftTrail.toList(),
+                            rightTrail = rightTrail.toList(),
+                            imageWidth = frame.imageWidth,
+                            imageHeight = frame.imageHeight,
+                            detectorState = detState,
+                            frameTimestampMs = frame.timestampMs,
                         )
                     }
-                    val detState = synchronized(detector) { detector.getState() }
+                }
+
+                val hasPose = nextSnapshot?.landmarks != null
+                val quality = detState.trackingQuality
+                val nextIsLow = !hasPose || quality == TrackingQuality.LOST || quality == TrackingQuality.LOW
+                val nextGuarded = hasPose && detState.chinGuardActive && !nextIsLow
+                val badgeTag = activeSensitivityRef.value.badgeTag
+                val nextGuardText = when {
+                    !hasPose && quality == TrackingQuality.LOST -> "BUSCANDO POSE"
+                    nextIsLow -> "AJUSTE LUZ"
+                    nextGuarded -> "GUARDA · $badgeTag"
+                    else -> "PRONTO · $badgeTag"
+                }
+
+                mainExecutor.execute {
+                    if (!activeTrainingRef.value) return@execute
+
+                    // Updating overlaySnapshotState only invalidates the Canvas draw phase.
+                    overlaySnapshotState.value = nextSnapshot
+
+                    if (liveFps != frame.fps) liveFps = frame.fps
+                    if (activeDelegateLabel != frame.delegateLabel) activeDelegateLabel = frame.delegateLabel
+                    if (guardBadgeText != nextGuardText) guardBadgeText = nextGuardText
+                    if (guardBadgeIsGuarded != nextGuarded) guardBadgeIsGuarded = nextGuarded
+                    if (guardBadgeIsLow != nextIsLow) guardBadgeIsLow = nextIsLow
 
                     for (punch in punches) {
                         when (punch) {
@@ -251,29 +316,6 @@ fun BoxkinectScreen(
                         }
                         lastPunch = punch
                         lastPunchTriggerId += 1
-                        if (activeSoundRef.value) {
-                            soundPlayer.play(punch)
-                        }
-                    }
-
-                    liveFps = frame.fps
-                    activeDelegateLabel = frame.delegateLabel
-
-                    val smoothed = smoothLandmarksForOverlay(frame.landmarks)
-                    if (smoothed == null && detState.trackingQuality == TrackingQuality.LOST) {
-                        clearOverlayBuffers()
-                    } else {
-                        pushTrail(leftTrail, smoothed?.getOrNull(PoseLandmarkIndex.LEFT_WRIST))
-                        pushTrail(rightTrail, smoothed?.getOrNull(PoseLandmarkIndex.RIGHT_WRIST))
-                        overlaySnapshot = OverlaySnapshot(
-                            landmarks = smoothed,
-                            leftTrail = leftTrail.toList(),
-                            rightTrail = rightTrail.toList(),
-                            imageWidth = frame.imageWidth,
-                            imageHeight = frame.imageHeight,
-                            detectorState = detState,
-                            frameTimestampMs = frame.timestampMs,
-                        )
                     }
                 }
             },
@@ -378,22 +420,27 @@ fun BoxkinectScreen(
                 else -> throw IllegalStateException("Nenhuma câmera encontrada neste aparelho.")
             }
 
-            val preview = Preview.Builder().build().also {
-                it.surfaceProvider = previewView.surfaceProvider
-            }
+            // Target 30-60 FPS so auto-exposure prefers faster shutter speeds and higher capture FPS.
+            val preview = Preview.Builder()
+                .setTargetFrameRate(Range(30, 60))
+                .build()
+                .also { it.surfaceProvider = previewView.surfaceProvider }
 
+            // 320x240 is 4x fewer pixels than 640x480 while exceeding MediaPipe's 256x256 input size.
             val resolutionSelector = ResolutionSelector.Builder()
                 .setResolutionStrategy(
                     ResolutionStrategy(
-                        Size(640, 480),
+                        Size(320, 240),
                         ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
                     ),
                 )
                 .build()
 
+            // Native C++ NEON rotation inside CameraX eliminates Java/Skia bitmap rotation per frame.
             val analysis = ImageAnalysis.Builder()
                 .setResolutionSelector(resolutionSelector)
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                .setOutputImageRotationEnabled(true)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
 
@@ -583,7 +630,7 @@ fun BoxkinectScreen(
 
                     if (isCameraLive) {
                         PoseOverlayCanvas(
-                            snapshot = overlaySnapshot,
+                            snapshotProvider = { overlaySnapshotState.value },
                             mirrorHorizontally = useFrontCamera,
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -657,32 +704,21 @@ fun BoxkinectScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (isCameraLive && isModelReady) {
-                            val detState = overlaySnapshot?.detectorState
-                            val hasPose = overlaySnapshot?.landmarks != null
-                            val quality = detState?.trackingQuality ?: TrackingQuality.LOST
-                            val isLow = !hasPose || quality == TrackingQuality.LOST || quality == TrackingQuality.LOW
-                            val guarded = hasPose && detState?.chinGuardActive == true && !isLow
-                            val guardText = when {
-                                !hasPose && quality == TrackingQuality.LOST -> "BUSCANDO POSE"
-                                isLow -> "AJUSTE LUZ"
-                                guarded -> "GUARDA · ${sensitivity.badgeTag}"
-                                else -> "PRONTO · ${sensitivity.badgeTag}"
-                            }
                             StatusBadge(
-                                text = guardText,
+                                text = guardBadgeText,
                                 dotColor = when {
-                                    guarded -> BoxkinectColors.Accent
-                                    isLow -> BoxkinectColors.Coral
+                                    guardBadgeIsGuarded -> BoxkinectColors.Accent
+                                    guardBadgeIsLow -> BoxkinectColors.Coral
                                     else -> Color(0xFF999999)
                                 },
                                 borderColor = when {
-                                    guarded -> BoxkinectColors.Accent.copy(alpha = 0.45f)
-                                    isLow -> BoxkinectColors.Coral.copy(alpha = 0.45f)
+                                    guardBadgeIsGuarded -> BoxkinectColors.Accent.copy(alpha = 0.45f)
+                                    guardBadgeIsLow -> BoxkinectColors.Coral.copy(alpha = 0.45f)
                                     else -> Color.White.copy(alpha = 0.14f)
                                 },
                                 bgColor = when {
-                                    guarded -> BoxkinectColors.GuardBg
-                                    isLow -> BoxkinectColors.LowQualityBg
+                                    guardBadgeIsGuarded -> BoxkinectColors.GuardBg
+                                    guardBadgeIsLow -> BoxkinectColors.LowQualityBg
                                     else -> BoxkinectColors.BadgeBg
                                 },
                             )
@@ -929,8 +965,10 @@ fun BoxkinectScreen(
                         stance = next
                         prefs.stance = next
                         synchronized(detector) { detector.reset() }
-                        leftTrail.clear()
-                        rightTrail.clear()
+                        synchronized(overlayLock) {
+                            leftTrail.clear()
+                            rightTrail.clear()
+                        }
                     },
                 )
 
@@ -946,8 +984,10 @@ fun BoxkinectScreen(
                             detector.setSensitivity(next)
                             detector.reset()
                         }
-                        leftTrail.clear()
-                        rightTrail.clear()
+                        synchronized(overlayLock) {
+                            leftTrail.clear()
+                            rightTrail.clear()
+                        }
                     },
                 )
 
