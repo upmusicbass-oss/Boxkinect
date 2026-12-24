@@ -30,8 +30,27 @@ Navegador moderno com suporte a câmera e WebAssembly. Acesso à câmera requer 
 
 Para a câmera reconhecer melhor os golpes, posicione-a na altura do peito, ilumine o corpo pela frente (evite uma janela muito clara atrás de você) e mantenha rosto, ombros e punhos visíveis no enquadramento. O detector usa também a escala 3D para reduzir erros quando o corpo gira de lado e tolera oclusões curtas dos punhos.
 
-## Testes
+## App Android Nativo (`android/`)
+
+O repositório também inclui um aplicativo Android nativo em **Kotlin + Jetpack Compose + CameraX + MediaPipe Pose Landmarker** dentro da pasta `android/`:
+
+- Roda **100% offline e local** com aceleração nativa **GPU** (e fallback automático para **CPU**).
+- Inclui dois modelos de pose selecionáveis no app: **Preciso (`pose_landmarker_full.task`)** e **Rápido (`pose_landmarker_lite.task`)**.
+- Mesmo algoritmo de detecção com filtro One-Euro, escala 2D/3D, seletor de **Base**, **Sensibilidade**, troca de câmera (frontal/traseira), FPS ao vivo, tela sempre acesa durante o treino e som sintetizado nativo via `AudioTrack`.
+
+### Compilar e testar o Android
+
+```bash
+cd android
+./gradlew testDebugUnitTest
+./gradlew assembleRelease
+```
+
+O APK gerado fica em `android/app/build/outputs/apk/release/app-release.apk`.
+
+## Testes (Web)
 
 ```bash
 node --test tests/punch-detector.test.mjs
 ```
+

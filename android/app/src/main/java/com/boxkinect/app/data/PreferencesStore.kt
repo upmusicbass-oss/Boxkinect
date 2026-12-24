@@ -1,0 +1,44 @@
+package com.boxkinect.app.data
+
+import android.content.Context
+import com.boxkinect.app.detector.Sensitivity
+import com.boxkinect.app.detector.Stance
+import com.boxkinect.app.vision.ModelVariant
+
+class PreferencesStore(context: Context) {
+    private val prefs = context.getSharedPreferences("boxkinect_prefs", Context.MODE_PRIVATE)
+
+    var stance: Stance
+        get() = prefs.getString(KEY_STANCE, null)
+            ?.let { runCatching { Stance.valueOf(it) }.getOrNull() }
+            ?: Stance.ORTHODOX
+        set(value) = prefs.edit().putString(KEY_STANCE, value.name).apply()
+
+    var sensitivity: Sensitivity
+        get() = prefs.getString(KEY_SENSITIVITY, null)
+            ?.let { runCatching { Sensitivity.valueOf(it) }.getOrNull() }
+            ?: Sensitivity.MEDIUM
+        set(value) = prefs.edit().putString(KEY_SENSITIVITY, value.name).apply()
+
+    var modelVariant: ModelVariant
+        get() = prefs.getString(KEY_MODEL, null)
+            ?.let { runCatching { ModelVariant.valueOf(it) }.getOrNull() }
+            ?: ModelVariant.FULL
+        set(value) = prefs.edit().putString(KEY_MODEL, value.name).apply()
+
+    var soundEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SOUND, true)
+        set(value) = prefs.edit().putBoolean(KEY_SOUND, value).apply()
+
+    var useFrontCamera: Boolean
+        get() = prefs.getBoolean(KEY_FRONT_CAMERA, true)
+        set(value) = prefs.edit().putBoolean(KEY_FRONT_CAMERA, value).apply()
+
+    companion object {
+        private const val KEY_STANCE = "stance"
+        private const val KEY_SENSITIVITY = "sensitivity"
+        private const val KEY_MODEL = "model_variant"
+        private const val KEY_SOUND = "sound_enabled"
+        private const val KEY_FRONT_CAMERA = "front_camera"
+    }
+}
