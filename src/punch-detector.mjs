@@ -14,6 +14,7 @@ const LANDMARKS = {
 
 const GUARD_FRAMES = 2;
 const RECOVERY_FRAMES = 2;
+const QUIET_REARM_FRAMES = 6;
 const PUNCH_COOLDOWN_MS = 180;
 const VISIBILITY_THRESHOLD = 0.35;
 const LANDMARK_GRACE_MS = 380;
@@ -42,6 +43,37 @@ const BASELINE_MAX_SPEED = 0.5;
 const BASELINE_MAX_TRAVEL = 0.055;
 const CHIN_BASELINE_MAX_TRAVEL = 0.05;
 const RECOVERY_MAX_SPEED = 0.95;
+
+export const SENSITIVITY_PRESETS = {
+  high: {
+    travelScale: 1,
+    reachScale: 1,
+    depthScale: 1,
+    speedScale: 1,
+    angleScale: 1,
+    minStraightSpeed: 0.25,
+  },
+  medium: {
+    travelScale: 1.32,
+    reachScale: 1.28,
+    depthScale: 1.35,
+    speedScale: 1.25,
+    angleScale: 1.15,
+    minStraightSpeed: 0.55,
+  },
+  low: {
+    travelScale: 1.7,
+    reachScale: 1.55,
+    depthScale: 1.75,
+    speedScale: 1.55,
+    angleScale: 1.3,
+    minStraightSpeed: 0.95,
+  },
+};
+
+function resolveSensitivity(value) {
+  return Object.hasOwn(SENSITIVITY_PRESETS, value) ? value : 'high';
+}
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
@@ -163,6 +195,7 @@ function createArmState() {
     phase: 'seeking-guard',
     guardFrames: 0,
     recoveryFrames: 0,
+    quietRecoveryFrames: 0,
     chinGuard: false,
     // Separate 2D and 3D filtered signals so coordinate spaces never jump mid-punch.
     relWrist2dFilter: createPointFilter(false),
@@ -244,8 +277,9 @@ function isPointNearGuard(relWrist, reach, angle, chinGuard) {
   return reach < 1.15 && angle >= 25 && angle <= 166;
 }
 
-export function createPunchDetector() {
+export function createPunchDetector(options = {}) {
   const arms = { left: createArmState(), right: createArmState() };
+  let sensitivity = resolveSensitivity(options.sensitivity);
   let chinGuardActive = false;
   let lastPoseSeenAt = null;
   let lastFrontalImageScale = 0;
@@ -259,6 +293,14 @@ export function createPunchDetector() {
     lastFrontalImageScale = 0;
     smoothWorldScale = 0;
     trackingQuality = 'lost';
+  }
+
+  function setSensitivity(next) {
+    sensitivity = resolveSensitivity(next);
+  }
+
+  function getSensitivity() {
+    return sensitivity;
   }
 
   function handleMissing(now) {
@@ -277,6 +319,7 @@ export function createPunchDetector() {
       return [];
     }
 
+    const preset = SENSITIVITY_PRESETS[sensitivity];
     const leftShoulder = visiblePoint(landmarks, LANDMARKS.leftShoulder);
     const rightShoulder = visiblePoint(landmarks, LANDMARKS.rightShoulder);
     const rawImageShoulder = Number.isFinite(shoulderWidth) && shoulderWidth > 0
@@ -337,7 +380,9 @@ export function createPunchDetector() {
     let totalVisibility = 0;
 
     for (const side of ['left', 'right']) {
+      const otherSide = side === 'left' ? 'right' : 'left';
       const shoulder = visiblePoint(landmarks, LANDMARKS[`${side}Shoulder`]);
+      const otherShoulder = visiblePoint(landmarks, LANDMARKS[`${otherSide}Shoulder`]);
       const elbow = visiblePoint(landmarks, LANDMARKS[`${side}Elbow`]);
       const wrist = visiblePoint(landmarks, LANDMARKS[`${side}Wrist`]);
       const state = arms[side];
@@ -380,6 +425,7 @@ export function createPunchDetector() {
 
       // Shoulder-relative 3D world coordinates when valid.
       const worldShoulder = visiblePoint(worldLandmarks, LANDMARKS[`${side}Shoulder`]);
+      const worldOtherShoulder = visiblePoint(worldLandmarks, LANDMARKS[`${otherSide}Shoulder`]);
       const worldElbow = visiblePoint(worldLandmarks, LANDMARKS[`${side}Elbow`]);
       const worldWrist = visiblePoint(worldLandmarks, LANDMARKS[`${side}Wrist`]);
       const hasWorld = Boolean(worldScale > 0.02 && worldShoulder && worldElbow && worldWrist);
@@ -438,6 +484,7 @@ export function createPunchDetector() {
 
         if (now - state.lastPunch < PUNCH_COOLDOWN_MS) {
           state.recoveryFrames = 0;
+          state.quietRecoveryFrames = 0;
           continue;
         }
 
@@ -445,10 +492,10 @@ export function createPunchDetector() {
         const relDist3d = hasWorld && state.guardRelWrist3d
           ? distance3d(state.relWrist3d, state.guardRelWrist3d)
           : Infinity;
-        const nearBaseline = Math.min(relDist2d, relDist3d) < GUARD_REARM_REL_DIST
-          && activeReach <= (hasWorld && state.guardReach3d !== null ? state.guardReach3d : state.guardReach2d) + GUARD_REARM_REACH_MARGIN;
-
         const guardBaseReach = hasWorld && state.guardReach3d !== null ? state.guardReach3d : state.guardReach2d;
+        const nearBaseline = Math.min(relDist2d, relDist3d) < GUARD_REARM_REL_DIST
+          && activeReach <= guardBaseReach + GUARD_REARM_REACH_MARGIN;
+
         const peakReach = hasWorld && state.peakReach3d !== null ? state.peakReach3d : state.peakReach2d;
         const extension = Math.max(0, (peakReach ?? activeReach) - (guardBaseReach ?? activeReach));
         const retracted = (peakReach ?? activeReach) - activeReach;
@@ -459,9 +506,18 @@ export function createPunchDetector() {
           || (retractedEnough && inGuard))
           && speed <= RECOVERY_MAX_SPEED;
 
+        // Fallback so compact hooks or guard shifts never leave an arm stuck in recovering.
+        const settledInGuard = inGuard
+          && activeReach < 0.95
+          && activeAngle <= 145
+          && speed <= BASELINE_MAX_SPEED;
+        state.quietRecoveryFrames = settledInGuard ? state.quietRecoveryFrames + 1 : 0;
+
         state.recoveryFrames = returnedToGuard ? state.recoveryFrames + 1 : 0;
-        if (state.recoveryFrames >= RECOVERY_FRAMES) {
+        if (state.recoveryFrames >= RECOVERY_FRAMES || state.quietRecoveryFrames >= QUIET_REARM_FRAMES) {
           state.phase = 'armed';
+          state.recoveryFrames = 0;
+          state.quietRecoveryFrames = 0;
           state.chinGuard = bothHandsNearChin;
           snapshotBaseline(state);
         }
@@ -474,15 +530,19 @@ export function createPunchDetector() {
       }
 
       const useWorldBaseline = hasWorld && state.guardRelWrist3d !== null && state.guardReach3d !== null;
-      const travel2d = state.guardRelWrist2d ? distance2d(state.relWrist2d, state.guardRelWrist2d) : 0;
-      const horiz2d = state.guardRelWrist2d ? Math.abs(state.relWrist2d.x - state.guardRelWrist2d.x) : 0;
-      const vert2d = state.guardRelWrist2d ? Math.abs(state.relWrist2d.y - state.guardRelWrist2d.y) : 0;
+      const dx2d = state.guardRelWrist2d ? state.relWrist2d.x - state.guardRelWrist2d.x : 0;
+      const dy2d = state.guardRelWrist2d ? state.relWrist2d.y - state.guardRelWrist2d.y : 0;
+      const travel2d = Math.hypot(dx2d, dy2d);
+      const horiz2d = Math.abs(dx2d);
+      const vert2d = Math.abs(dy2d);
       const reachDelta2d = state.guardReach2d !== null ? state.reach2d - state.guardReach2d : 0;
       const angleDelta2d = state.guardAngle2d !== null ? state.angle2d - state.guardAngle2d : 0;
 
+      const dx3d = useWorldBaseline ? state.relWrist3d.x - state.guardRelWrist3d.x : 0;
+      const dy3d = useWorldBaseline ? state.relWrist3d.y - state.guardRelWrist3d.y : 0;
       const travel3d = useWorldBaseline ? distance3d(state.relWrist3d, state.guardRelWrist3d) : 0;
-      const horiz3d = useWorldBaseline ? Math.abs(state.relWrist3d.x - state.guardRelWrist3d.x) : 0;
-      const vert3d = useWorldBaseline ? Math.abs(state.relWrist3d.y - state.guardRelWrist3d.y) : 0;
+      const horiz3d = Math.abs(dx3d);
+      const vert3d = Math.abs(dy3d);
       const depthForward3d = useWorldBaseline ? -(state.relWrist3d.z - state.guardRelWrist3d.z) : 0;
       const depthAbs3d = useWorldBaseline ? Math.abs(state.relWrist3d.z - state.guardRelWrist3d.z) : 0;
       const reachDelta3d = useWorldBaseline ? state.reach3d - state.guardReach3d : 0;
@@ -494,6 +554,16 @@ export function createPunchDetector() {
       const primaryAngle = useWorldBaseline ? state.angle3d : state.angle2d;
       const primaryHoriz = useWorldBaseline ? Math.max(horiz3d, horiz2d * 0.85) : horiz2d;
       const primaryVert = useWorldBaseline ? Math.max(vert3d, vert2d * 0.85) : vert2d;
+      const primaryDy = useWorldBaseline ? dy3d : dy2d;
+
+      // Inward horizontal sweep toward/across the chest midline (coordinate-system agnostic).
+      const inwardSign2d = otherShoulder ? Math.sign(otherShoulder.x - shoulder.x) : 0;
+      const inwardSign3d = worldOtherShoulder && worldShoulder
+        ? Math.sign(worldOtherShoulder.x - worldShoulder.x)
+        : inwardSign2d;
+      const inwardSweep = useWorldBaseline
+        ? Math.max(dx3d * inwardSign3d, dx2d * inwardSign2d * 0.85)
+        : dx2d * inwardSign2d;
 
       // Adapt baseline slowly only while the hand is quiet in guard.
       const maxBaselineTravel = state.chinGuard ? CHIN_BASELINE_MAX_TRAVEL : BASELINE_MAX_TRAVEL;
@@ -504,38 +574,73 @@ export function createPunchDetector() {
 
       if (now - state.lastPunch < PUNCH_COOLDOWN_MS) continue;
 
-      const minTravel = state.chinGuard ? 0.085 : 0.1;
-      const minReach = state.chinGuard ? 0.055 : 0.07;
-      const minDepthForward = 0.06;
-
-      const isExtending = primaryReachDelta >= 0.03 && primaryAngleDelta >= 12;
-      const forwardThrust = useWorldBaseline && depthForward3d >= minDepthForward && travel3d >= 0.07;
-      const extensionStrike = primaryReachDelta >= minReach && (primaryTravel >= minTravel * 0.85 || primaryAngleDelta >= 16);
-      const lateralArcStrike = !isExtending
-        && primaryTravel >= 0.14
-        && (primaryHoriz >= 0.075 || primaryVert >= 0.09)
-        && primaryReachDelta < 0.04
-        && primaryAngle >= 30 && primaryAngle <= 130
-        && speed >= 0.55;
-
-      if (!forwardThrust && !extensionStrike && !lateralArcStrike) {
+      // Ignore casual downward guard drops (lowering arms to rest or touch controls).
+      const downwardDrop = primaryDy > 0.06
+        && primaryDy > primaryHoriz * 1.5
+        && depthForward3d < 0.06 * preset.depthScale
+        && speed < 1.35;
+      if (downwardDrop) {
+        blendBaseline(state, 0.2);
         continue;
       }
 
-      // Classify straight (jab/cross) vs curved lateral (hook).
-      const straightSignal = forwardThrust
-        || primaryReachDelta >= 0.07
-        || primaryAngle >= 115
-        || primaryAngleDelta >= 18;
-      const hookSignal = !forwardThrust
+      const minTravel = (state.chinGuard ? 0.085 : 0.1) * preset.travelScale;
+      const minReach = (state.chinGuard ? 0.055 : 0.07) * preset.reachScale;
+      const minDepthForward = 0.06 * preset.depthScale;
+      const minAngleDelta = 16 * preset.angleScale;
+      const minHookTravel = 0.14 * preset.travelScale;
+      const minHookSpeed = 0.55 * preset.speedScale;
+
+      const bentElbow = primaryAngle >= 30 && primaryAngle <= 125;
+      const elbowNotSnappingStraight = primaryAngleDelta < 28;
+      const lateralDominatesDepth = !useWorldBaseline || horiz3d >= depthForward3d * 0.9;
+      const inwardHookArc = bentElbow
+        && elbowNotSnappingStraight
+        && inwardSweep >= Math.max(0.11 * preset.travelScale, primaryTravel * 0.45)
+        && primaryTravel >= minHookTravel
+        && lateralDominatesDepth
+        && speed >= minHookSpeed;
+
+      const isExtending = primaryReachDelta >= 0.03 * preset.reachScale && primaryAngleDelta >= 12 * preset.angleScale;
+      const hasStrikeSpeed = speed >= preset.minStraightSpeed;
+      const forwardThrust = useWorldBaseline
+        && hasStrikeSpeed
+        && depthForward3d >= minDepthForward
+        && travel3d >= 0.07 * preset.travelScale;
+      const extensionStrike = hasStrikeSpeed
+        && primaryReachDelta >= minReach
+        && (primaryTravel >= minTravel * 0.85 || primaryAngleDelta >= minAngleDelta);
+      const lateralArcStrike = !isExtending
+        && primaryTravel >= minHookTravel
+        && (primaryHoriz >= 0.075 * preset.travelScale || primaryVert >= 0.09 * preset.travelScale)
+        && primaryReachDelta < 0.04
+        && primaryAngle >= 30 && primaryAngle <= 130
+        && speed >= minHookSpeed;
+
+      if (!inwardHookArc && !forwardThrust && !extensionStrike && !lateralArcStrike) {
+        continue;
+      }
+
+      // Classify curved lateral (hook) vs straight (jab/cross).
+      // Bent-elbow inward sweep takes priority so real hooks with moderate forward reach are not misclassified.
+      const bentInwardSweep = bentElbow
+        && elbowNotSnappingStraight
+        && inwardSweep >= Math.max(0.1 * preset.travelScale, primaryTravel * 0.45)
+        && lateralDominatesDepth;
+      const straightSignal = !bentInwardSweep && (
+        forwardThrust
+        || primaryAngle >= 122
+        || (primaryReachDelta >= 0.07 * preset.reachScale && (primaryAngleDelta >= 18 * preset.angleScale || primaryAngle >= 112))
+      );
+      const compactHookSignal = !forwardThrust
         && !straightSignal
         && primaryAngle >= 30
         && primaryAngle <= 130
         && primaryReachDelta < 0.04
-        && (primaryHoriz >= 0.06 || primaryVert >= 0.08);
+        && (primaryHoriz >= 0.06 * preset.travelScale || primaryVert >= 0.08 * preset.travelScale);
 
       let kind = null;
-      if (hookSignal) {
+      if (inwardHookArc || bentInwardSweep || compactHookSignal) {
         kind = 'hook';
       } else if (straightSignal) {
         kind = side === leadSide ? 'jab' : 'cross';
@@ -544,7 +649,10 @@ export function createPunchDetector() {
       }
 
       if (kind) {
-        const score = primaryTravel + Math.max(0, primaryReachDelta) * 1.4 + Math.max(0, depthForward3d) * 1.5;
+        const score = primaryTravel
+          + Math.max(0, primaryReachDelta) * 1.4
+          + Math.max(0, depthForward3d) * 1.5
+          + Math.max(0, inwardSweep) * 0.9;
         candidates.push({ side, kind, score });
       }
     }
@@ -565,24 +673,25 @@ export function createPunchDetector() {
 
     if (!candidates.length) return [];
 
-    // When both arms cross thresholds in the same frame, award the strongest strike.
+    // Award the strongest strike on this frame without locking the opposite arm,
+    // so rapid 1-2 combos can still register on the following frame.
     candidates.sort((a, b) => b.score - a.score);
     const winner = candidates[0];
-    for (const candidate of candidates) {
-      const armState = arms[candidate.side];
-      armState.phase = 'recovering';
-      armState.recoveryFrames = 0;
-      armState.lastPunch = now;
-      armState.lastPunchKind = candidate.kind;
-      armState.peakReach2d = armState.reach2d;
-      armState.peakReach3d = armState.hasWorld ? armState.reach3d : null;
-    }
+    const winnerArm = arms[winner.side];
+    winnerArm.phase = 'recovering';
+    winnerArm.recoveryFrames = 0;
+    winnerArm.quietRecoveryFrames = 0;
+    winnerArm.lastPunch = now;
+    winnerArm.lastPunchKind = winner.kind;
+    winnerArm.peakReach2d = winnerArm.reach2d;
+    winnerArm.peakReach3d = winnerArm.hasWorld ? winnerArm.reach3d : null;
 
     return [winner.kind];
   }
 
   function getState() {
     return {
+      sensitivity,
       chinGuardActive,
       trackingQuality,
       arms: {
@@ -607,6 +716,8 @@ export function createPunchDetector() {
   return {
     update,
     reset,
+    setSensitivity,
+    getSensitivity,
     isChinGuardActive: () => chinGuardActive,
     getState,
   };

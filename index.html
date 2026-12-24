@@ -23,13 +23,23 @@
           <h1 id="page-title">Entre no <span>ritmo.</span></h1>
           <p class="subtitle">A câmera acompanha seus braços e conta seus golpes.</p>
         </div>
-        <label class="stance-control" for="stance">
-          <span>Sua base</span>
-          <select id="stance">
-            <option value="orthodox">Ortodoxa · esquerda à frente</option>
-            <option value="southpaw">Canhota · direita à frente</option>
-          </select>
-        </label>
+        <div class="intro-controls">
+          <label class="stance-control" for="stance">
+            <span>Sua base</span>
+            <select id="stance">
+              <option value="orthodox">Ortodoxa · esquerda à frente</option>
+              <option value="southpaw">Canhota · direita à frente</option>
+            </select>
+          </label>
+          <label class="stance-control" for="sensitivity">
+            <span>Sensibilidade</span>
+            <select id="sensitivity">
+              <option value="medium" selected>Equilibrada · recomendada</option>
+              <option value="high">Alta · máxima</option>
+              <option value="low">Rigorosa · menos ruído</option>
+            </select>
+          </label>
+        </div>
       </section>
 
       <section class="training-grid" aria-label="Painel de treino">
@@ -43,8 +53,8 @@
               <span>Câmera na altura do peito e luz vindo da sua frente. Mantenha cabeça e punhos no quadro.</span>
             </div>
             <div class="camera-label"><span class="live-dot"></span><span id="camera-label">CÂMERA DESLIGADA</span></div>
-            <div class="camera-label guard-indicator" id="guard-indicator" style="left:auto;right:13px;display:none" role="status" hidden>
-              <span class="live-dot"></span><span id="guard-text">SENSIBILIDADE MAX</span>
+            <div class="camera-label guard-indicator" id="guard-indicator" role="status" hidden>
+              <span class="live-dot"></span><span id="guard-text">PRONTO · EQ</span>
             </div>
             <div class="last-punch" id="last-punch" aria-live="polite" hidden>
               <span class="punch-flash">✦</span><span><small>GOLPE DETECTADO</small><strong id="last-punch-name">JAB</strong></span>

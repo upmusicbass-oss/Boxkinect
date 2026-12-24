@@ -3,6 +3,15 @@ import { createPunchDetector } from './punch-detector.mjs';
 const MODEL_URL = './vendor/mediapipe/pose_landmarker_lite.task';
 const WASM_URL = './vendor/mediapipe/wasm';
 const VISION_MODULE_URL = '../vendor/mediapipe/vision_bundle.mjs';
+const STORAGE_KEYS = {
+  stance: 'boxkinect:stance',
+  sensitivity: 'boxkinect:sensitivity',
+};
+const SENSITIVITY_LABELS = {
+  high: { badge: 'MAX', name: 'Alta' },
+  medium: { badge: 'EQ', name: 'Equilibrada' },
+  low: { badge: 'RIG', name: 'Rigorosa' },
+};
 const LANDMARKS = {
   nose: 0,
   mouthLeft: 9,
@@ -35,6 +44,7 @@ const elements = {
   stop: document.querySelector('#stop-button'),
   reset: document.querySelector('#reset-button'),
   stance: document.querySelector('#stance'),
+  sensitivity: document.querySelector('#sensitivity'),
   elapsed: document.querySelector('#session-time'),
   total: document.querySelector('#total-count'),
   jab: document.querySelector('#jab-count'),
@@ -44,19 +54,49 @@ const elements = {
   lastPunchName: document.querySelector('#last-punch-name'),
 };
 
+function readPreference(key, allowedValues, fallback) {
+  try {
+    const saved = window.localStorage.getItem(key);
+    return allowedValues.includes(saved) ? saved : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function savePreference(key, value) {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage errors in restricted/private browser contexts.
+  }
+}
+
+const initialStance = readPreference(STORAGE_KEYS.stance, ['orthodox', 'southpaw'], elements.stance.value);
+elements.stance.value = initialStance;
+
+const initialSensitivity = elements.sensitivity
+  ? readPreference(STORAGE_KEYS.sensitivity, ['low', 'medium', 'high'], elements.sensitivity.value || 'medium')
+  : 'high';
+if (elements.sensitivity) {
+  elements.sensitivity.value = initialSensitivity;
+}
+
 const context = elements.canvas.getContext('2d');
 const counts = { jab: 0, cross: 0, hook: 0 };
-const punchDetector = createPunchDetector();
+const punchDetector = createPunchDetector({ sensitivity: initialSensitivity });
 let landmarkerPromise;
 let landmarker;
 let stream;
 let animationFrame;
 let videoFrameCallbackId;
 let sessionStartedAt = 0;
+let accumulatedSessionMs = 0;
+let sessionTimerId;
 let lastVideoTime = -1;
 let lastDetectTimestamp = 0;
 let punchFlashTimeout;
 let audioContext;
+let punchNoiseBuffer;
 let soundEnabled = true;
 
 // Smoothed overlay state (separate from detector math for crisp, jitter-free rendering).
@@ -66,6 +106,12 @@ const wristTrails = { left: [], right: [] };
 function setStatus(message, isError = false) {
   elements.status.textContent = message;
   elements.status.classList.toggle('error', isError);
+}
+
+function updateSessionClock() {
+  const totalMs = accumulatedSessionMs + (sessionStartedAt ? Date.now() - sessionStartedAt : 0);
+  const seconds = Math.max(0, Math.floor(totalMs / 1000));
+  elements.elapsed.textContent = `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
 function point(landmarks, index, minVisibility = 0.35) {
@@ -258,8 +304,8 @@ function drawPose(landmarks, detectorState, now) {
 
 function updateGuardBadge(detectorState, hasPose) {
   elements.guardIndicator.hidden = false;
-  elements.guardIndicator.style.display = 'flex';
-  const { chinGuardActive, trackingQuality } = detectorState;
+  const { chinGuardActive, trackingQuality, sensitivity } = detectorState;
+  const badgeTag = (SENSITIVITY_LABELS[sensitivity] || SENSITIVITY_LABELS.high).badge;
   const isLow = !hasPose || trackingQuality === 'lost' || trackingQuality === 'low';
 
   if (!hasPose && trackingQuality === 'lost') {
@@ -267,23 +313,13 @@ function updateGuardBadge(detectorState, hasPose) {
   } else if (isLow) {
     elements.guardText.textContent = 'AJUSTE LUZ · QUADRO';
   } else if (chinGuardActive) {
-    elements.guardText.textContent = 'GUARDA · MAX';
+    elements.guardText.textContent = `GUARDA · ${badgeTag}`;
   } else {
-    elements.guardText.textContent = 'PRONTO · MAX';
+    elements.guardText.textContent = `PRONTO · ${badgeTag}`;
   }
 
   elements.guardIndicator.classList.toggle('is-guarded', Boolean(hasPose && chinGuardActive && !isLow));
   elements.guardIndicator.classList.toggle('is-low-quality', isLow);
-  elements.guardIndicator.style.borderColor = chinGuardActive && !isLow
-    ? '#d9ff6166'
-    : isLow
-      ? '#ff704f66'
-      : '#ffffff20';
-  elements.guardIndicator.style.background = chinGuardActive && !isLow
-    ? '#14170fdb'
-    : isLow
-      ? '#211512db'
-      : '#111318bb';
 }
 
 function syncCanvasSize() {
@@ -294,21 +330,40 @@ function syncCanvasSize() {
   }
 }
 
-function preparePunchAudio() {
-  if (!soundEnabled || audioContext) return;
-  const AudioContextClass = window.AudioContext;
-  if (!AudioContextClass) {
-    soundEnabled = false;
-    elements.sound.disabled = true;
-    elements.sound.setAttribute('aria-pressed', 'false');
-    elements.sound.setAttribute('aria-label', 'Som indisponível neste navegador');
-    setStatus('Áudio não está disponível neste navegador; o treino continuará sem som.');
-    return;
+function getOrCreateNoiseBuffer(ctx) {
+  if (punchNoiseBuffer && punchNoiseBuffer.sampleRate === ctx.sampleRate) {
+    return punchNoiseBuffer;
   }
-  audioContext = new AudioContextClass();
-  audioContext.resume().catch(() => {
-    setStatus('O navegador bloqueou o áudio. Toque no botão de som para ativá-lo.');
-  });
+  const length = Math.floor(ctx.sampleRate * 0.07);
+  const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let index = 0; index < length; index += 1) {
+    data[index] = (Math.random() * 2 - 1) * (1 - index / length);
+  }
+  punchNoiseBuffer = buffer;
+  return buffer;
+}
+
+function preparePunchAudio() {
+  if (!soundEnabled) return;
+  if (!audioContext) {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) {
+      soundEnabled = false;
+      elements.sound.disabled = true;
+      elements.sound.setAttribute('aria-pressed', 'false');
+      elements.sound.setAttribute('aria-label', 'Som indisponível neste navegador');
+      setStatus('Áudio não está disponível neste navegador; o treino continuará sem som.');
+      return;
+    }
+    audioContext = new AudioContextClass();
+    getOrCreateNoiseBuffer(audioContext);
+  }
+  if (audioContext.state === 'suspended') {
+    audioContext.resume().catch(() => {
+      setStatus('O navegador bloqueou o áudio. Toque no botão de som para ativá-lo.');
+    });
+  }
 }
 
 function playPunchSound(kind) {
@@ -331,15 +386,9 @@ function playPunchSound(kind) {
     oscillator.start(now);
     oscillator.stop(now + 0.14);
 
-    const length = Math.floor(audioContext.sampleRate * 0.07);
-    const noiseBuffer = audioContext.createBuffer(1, length, audioContext.sampleRate);
-    const noiseData = noiseBuffer.getChannelData(0);
-    for (let index = 0; index < length; index += 1) {
-      noiseData[index] = (Math.random() * 2 - 1) * (1 - index / length);
-    }
     const noise = audioContext.createBufferSource();
     const noiseGain = audioContext.createGain();
-    noise.buffer = noiseBuffer;
+    noise.buffer = getOrCreateNoiseBuffer(audioContext);
     noiseGain.gain.setValueAtTime(0.16, now);
     noiseGain.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
     noise.connect(noiseGain);
@@ -457,10 +506,7 @@ function processFrame() {
         }
         updateGuardBadge(detectorState, false);
       }
-      if (sessionStartedAt) {
-        const seconds = Math.floor((Date.now() - sessionStartedAt) / 1000);
-        elements.elapsed.textContent = `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
-      }
+      updateSessionClock();
     } catch (error) {
       stopTraining();
       setStatus(`Não foi possível continuar a detecção: ${error.message}`, true);
@@ -470,7 +516,28 @@ function processFrame() {
   scheduleNextFrame();
 }
 
+function formatCameraError(error) {
+  if (error.name === 'NotAllowedError' || error.name === 'PermissionDeniedError') {
+    return 'Permita o acesso à câmera nas configurações do navegador e tente novamente.';
+  }
+  if (error.name === 'NotFoundError' || error.name === 'DevicesNotFoundError') {
+    return 'Nenhuma câmera foi encontrada neste dispositivo.';
+  }
+  if (error.name === 'NotReadableError' || error.name === 'TrackStartError') {
+    return 'A câmera parece estar em uso por outro aplicativo. Feche-o e tente novamente.';
+  }
+  if (error.name === 'OverconstrainedError') {
+    return 'Não foi possível ajustar a resolução da câmera neste dispositivo.';
+  }
+  return `Não foi possível iniciar: ${error.message}`;
+}
+
 async function startTraining() {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    setStatus('A câmera exige uma conexão segura (HTTPS ou localhost) e um navegador compatível.', true);
+    return;
+  }
+
   elements.start.disabled = true;
   preparePunchAudio();
   setStatus('Solicitando acesso à câmera…');
@@ -490,20 +557,21 @@ async function startTraining() {
     elements.frame.classList.add('is-live');
     elements.cameraLabel.textContent = 'CÂMERA ATIVA';
     elements.stop.disabled = false;
-    sessionStartedAt = Date.now();
     lastVideoTime = -1;
     lastDetectTimestamp = 0;
     setStatus('Carregando o modelo de pose. Fique visível e mantenha os braços no enquadramento.');
     landmarker = await getLandmarker();
     if (!stream) return;
-    elements.guardIndicator.hidden = false;
-    elements.guardIndicator.style.display = 'flex';
+    sessionStartedAt = Date.now();
+    clearInterval(sessionTimerId);
+    sessionTimerId = setInterval(updateSessionClock, 250);
+    updateSessionClock();
+    updateGuardBadge(punchDetector.getState(), false);
     setStatus('Para melhor captura, deixe a câmera na altura do peito e a luz na sua frente; mantenha cabeça e punhos visíveis.');
     scheduleNextFrame();
   } catch (error) {
     stopTraining();
-    const message = error.name === 'NotAllowedError' ? 'Permita o acesso à câmera nas configurações do navegador e tente novamente.' : error.name === 'NotFoundError' ? 'Nenhuma câmera foi encontrada neste dispositivo.' : `Não foi possível iniciar: ${error.message}`;
-    setStatus(message, true);
+    setStatus(formatCameraError(error), true);
   } finally {
     if (!stream) elements.start.disabled = false;
   }
@@ -516,6 +584,12 @@ function stopTraining() {
     elements.video.cancelVideoFrameCallback(videoFrameCallbackId);
   }
   videoFrameCallbackId = undefined;
+  clearInterval(sessionTimerId);
+  sessionTimerId = undefined;
+  if (sessionStartedAt) {
+    accumulatedSessionMs += Date.now() - sessionStartedAt;
+    sessionStartedAt = 0;
+  }
   if (stream) stream.getTracks().forEach((track) => track.stop());
   stream = undefined;
   elements.video.pause();
@@ -523,15 +597,12 @@ function stopTraining() {
   elements.frame.classList.remove('is-live');
   elements.cameraLabel.textContent = 'CÂMERA DESLIGADA';
   elements.guardIndicator.hidden = true;
-  elements.guardIndicator.style.display = 'none';
   elements.guardIndicator.classList.remove('is-guarded', 'is-low-quality');
-  elements.guardIndicator.style.borderColor = '';
-  elements.guardIndicator.style.background = '';
   elements.stop.disabled = true;
   elements.start.disabled = false;
-  sessionStartedAt = 0;
   lastVideoTime = -1;
   lastDetectTimestamp = 0;
+  updateSessionClock();
   resetOverlay();
   punchDetector.reset();
 }
@@ -544,23 +615,25 @@ function resetCounts() {
   elements.cross.textContent = '0';
   elements.hook.textContent = '0';
   elements.total.textContent = '0';
-  elements.elapsed.textContent = '00:00';
+  accumulatedSessionMs = 0;
+  sessionStartedAt = stream && landmarker ? Date.now() : 0;
+  updateSessionClock();
   elements.lastPunch.hidden = true;
   elements.targetMessage.textContent = 'Pronto para o primeiro golpe';
   elements.targetFigure.classList.remove('hit-jab', 'hit-cross', 'hit-hook', 'is-hit');
   resetOverlay();
   punchDetector.reset();
-  sessionStartedAt = stream ? Date.now() : 0;
   setStatus(stream ? 'Contagem zerada. Continue seu treino.' : 'Contagem zerada. Inicie o treino quando estiver pronto.');
 }
 
 elements.start.addEventListener('click', startTraining);
 elements.stop.addEventListener('click', () => {
   stopTraining();
-  setStatus('Treino encerrado. Sua contagem continua nesta página.');
+  setStatus('Treino encerrado. Sua contagem e tempo continuam nesta página.');
 });
 elements.reset.addEventListener('click', resetCounts);
 elements.stance.addEventListener('change', () => {
+  savePreference(STORAGE_KEYS.stance, elements.stance.value);
   punchDetector.reset();
   wristTrails.left.length = 0;
   wristTrails.right.length = 0;
@@ -568,6 +641,21 @@ elements.stance.addEventListener('change', () => {
     setStatus(`Base alterada para ${elements.stance.value === 'orthodox' ? 'Ortodoxa' : 'Canhota'}. Recalibrando guarda.`);
   }
 });
+if (elements.sensitivity) {
+  elements.sensitivity.addEventListener('change', () => {
+    const level = elements.sensitivity.value;
+    savePreference(STORAGE_KEYS.sensitivity, level);
+    punchDetector.setSensitivity(level);
+    punchDetector.reset();
+    wristTrails.left.length = 0;
+    wristTrails.right.length = 0;
+    const label = (SENSITIVITY_LABELS[level] || SENSITIVITY_LABELS.medium).name;
+    if (stream) {
+      updateGuardBadge(punchDetector.getState(), false);
+      setStatus(`Sensibilidade alterada para ${label}. Recalibrando guarda.`);
+    }
+  });
+}
 elements.sound.addEventListener('click', () => {
   soundEnabled = !soundEnabled;
   elements.sound.setAttribute('aria-pressed', String(soundEnabled));
