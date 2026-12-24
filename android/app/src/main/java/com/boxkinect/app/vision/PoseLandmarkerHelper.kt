@@ -1,35 +1,36 @@
 package com.boxkinect.app.vision
 
-import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.Matrix
 import android.os.SystemClock
+import androidx.annotation.OptIn
+import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageProxy
 import com.boxkinect.app.detector.PosePoint
-import com.google.mediapipe.framework.image.BitmapImageBuilder
-import com.google.mediapipe.tasks.core.BaseOptions
-import com.google.mediapipe.tasks.core.Delegate
-import com.google.mediapipe.tasks.vision.core.RunningMode
-import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
-import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarkerResult
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.pose.Pose
+import com.google.mlkit.vision.pose.PoseDetection
+import com.google.mlkit.vision.pose.PoseDetector
+import com.google.mlkit.vision.pose.PoseDetectorOptionsBase
+import com.google.mlkit.vision.pose.accurate.AccuratePoseDetectorOptions
+import com.google.mlkit.vision.pose.defaults.PoseDetectorOptions
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 enum class ModelVariant(
     val labelPt: String,
-    val assetFileName: String,
 ) {
-    LITE("Rápido", "pose_landmarker_lite.task"),
-    FULL("Preciso", "pose_landmarker_full.task"),
+    LITE("Rápido"),
+    FULL("Preciso"),
 }
 
 enum class ComputeDelegate(
     val labelPt: String,
     val badge: String,
 ) {
-    CPU("CPU · estável", "CPU"),
-    GPU("GPU · experimental", "GPU"),
+    AUTO("Auto · GPU/CPU", "AUTO"),
+    CPU("CPU · compatível", "CPU"),
 }
 
 data class PoseFrameResult(
@@ -42,23 +43,21 @@ data class PoseFrameResult(
     val delegateLabel: String,
 )
 
+/**
+ * Native Google ML Kit Pose Detection helper using zero-copy YUV_420_888 streaming
+ * (InputImage.fromMediaImage) with automatic GPU/NNAPI/CPU hardware acceleration.
+ */
 class PoseLandmarkerHelper(
-    private val context: Context,
     private val onResult: (PoseFrameResult) -> Unit,
     private val onError: (String) -> Unit,
 ) {
-    private val landmarkerRef = AtomicReference<PoseLandmarker?>(null)
+    private val detectorRef = AtomicReference<PoseDetector?>(null)
+    private val callbackExecutor: Executor = Executors.newSingleThreadExecutor()
     private val isClosed = AtomicBoolean(false)
-    private val isInferring = AtomicBoolean(false)
-    private val inferenceStartedAtMs = AtomicLong(0L)
     private val lastTimestampMs = AtomicLong(0L)
 
-    // Double-buffered reusable bitmaps eliminate per-frame allocations and GC pauses.
-    private val bitmapPool = arrayOfNulls<Bitmap>(2)
-    private var poolIndex = 0
-
     @Volatile
-    private var activeDelegateLabel: String = "CPU"
+    private var activeDelegateLabel: String = "AUTO"
 
     private var fpsWindowStartMs: Long = 0L
     private var fpsFrameCount: Int = 0
@@ -68,172 +67,105 @@ class PoseLandmarkerHelper(
 
     fun setup(
         modelVariant: ModelVariant,
-        preferredDelegate: ComputeDelegate = ComputeDelegate.CPU,
+        preferredDelegate: ComputeDelegate = ComputeDelegate.AUTO,
     ): String {
         closeInternal()
         isClosed.set(false)
-        isInferring.set(false)
         fpsWindowStartMs = SystemClock.uptimeMillis()
         fpsFrameCount = 0
         currentFps = 0
 
-        if (preferredDelegate == ComputeDelegate.GPU) {
-            val gpuAttempt = runCatching {
-                createLandmarker(modelVariant.assetFileName, Delegate.GPU)
-            }
-            if (gpuAttempt.isSuccess) {
-                val created = gpuAttempt.getOrNull()
-                if (isClosed.get()) {
-                    runCatching { created?.close() }
-                    return "GPU"
-                }
-                landmarkerRef.set(created)
-                activeDelegateLabel = "GPU"
-                return "GPU"
-            }
+        val hardwareConfig = if (preferredDelegate == ComputeDelegate.AUTO) {
+            PoseDetectorOptionsBase.CPU_GPU
+        } else {
+            PoseDetectorOptionsBase.CPU
         }
 
-        val cpuAttempt = runCatching {
-            createLandmarker(modelVariant.assetFileName, Delegate.CPU)
-        }
-        if (cpuAttempt.isSuccess) {
-            val created = cpuAttempt.getOrNull()
-            if (isClosed.get()) {
-                runCatching { created?.close() }
-                return "CPU"
-            }
-            landmarkerRef.set(created)
-            activeDelegateLabel = "CPU"
-            return "CPU"
+        val options: PoseDetectorOptionsBase = when (modelVariant) {
+            ModelVariant.LITE -> PoseDetectorOptions.Builder()
+                .setDetectorMode(PoseDetectorOptions.STREAM_MODE)
+                .setPreferredHardwareConfigs(hardwareConfig)
+                .build()
+
+            ModelVariant.FULL -> AccuratePoseDetectorOptions.Builder()
+                .setDetectorMode(AccuratePoseDetectorOptions.STREAM_MODE)
+                .setPreferredHardwareConfigs(hardwareConfig)
+                .build()
         }
 
-        val cpuMsg = cpuAttempt.exceptionOrNull()?.message ?: "erro desconhecido"
-        throw IllegalStateException("Falha ao carregar MediaPipe (CPU: $cpuMsg)")
+        val client = PoseDetection.getClient(options)
+        if (isClosed.get()) {
+            runCatching { client.close() }
+            return preferredDelegate.badge
+        }
+        detectorRef.set(client)
+        activeDelegateLabel = preferredDelegate.badge
+        return activeDelegateLabel
     }
 
+    @OptIn(ExperimentalGetImage::class)
     fun detectLiveStream(imageProxy: ImageProxy) {
-        val active = landmarkerRef.get()
-        if (active == null || isClosed.get()) {
+        val active = detectorRef.get()
+        val mediaImage = imageProxy.image
+        if (active == null || mediaImage == null || isClosed.get()) {
             imageProxy.close()
             return
         }
-
-        val now = SystemClock.uptimeMillis()
-        // Drop incoming frame immediately if MediaPipe is still busy with the previous frame,
-        // freeing CPU cores for inference instead of wasting cycles copying pixels.
-        if (!isInferring.compareAndSet(false, true)) {
-            if (now - inferenceStartedAtMs.get() < INFERENCE_WATCHDOG_MS) {
-                imageProxy.close()
-                return
-            }
-            // Watchdog recovery if a callback was ever skipped.
-            isInferring.set(true)
-        }
-        inferenceStartedAtMs.set(now)
 
         val rotationDegrees = imageProxy.imageInfo.rotationDegrees
-        val bitmap = try {
-            extractBitmapFast(imageProxy)
+        val uprightWidth = if (rotationDegrees == 90 || rotationDegrees == 270) {
+            imageProxy.height
+        } else {
+            imageProxy.width
+        }
+        val uprightHeight = if (rotationDegrees == 90 || rotationDegrees == 270) {
+            imageProxy.width
+        } else {
+            imageProxy.height
+        }
+
+        val inputImage = try {
+            InputImage.fromMediaImage(mediaImage, rotationDegrees)
         } catch (error: Throwable) {
-            isInferring.set(false)
             imageProxy.close()
-            onError("Erro ao ler frame da câmera: ${error.message}")
+            onError("Erro ao preparar frame da câmera: ${error.message}")
             return
         }
-        imageProxy.close()
 
-        // When CameraX setOutputImageRotationEnabled(true) is active, rotationDegrees is 0
-        // and we completely skip Java/Skia Bitmap rotation!
-        val uprightBitmap = if (rotationDegrees != 0) {
-            val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, false)
-        } else {
-            bitmap
-        }
-
-        val timestampMs = lastTimestampMs.updateAndGet { prev ->
-            if (now > prev) now else prev + 1L
-        }
-
-        try {
-            val mpImage = BitmapImageBuilder(uprightBitmap).build()
-            active.detectAsync(mpImage, timestampMs)
-        } catch (error: Throwable) {
-            isInferring.set(false)
-            onError("Erro na inferência de pose: ${error.message}")
-        }
-    }
-
-    private fun extractBitmapFast(imageProxy: ImageProxy): Bitmap {
-        val width = imageProxy.width
-        val height = imageProxy.height
-        val plane = imageProxy.planes[0]
-        val expectedStride = width * 4
-
-        // Fast zero-allocation path when RGBA buffer is tightly packed.
-        if (plane.rowStride == expectedStride && plane.pixelStride == 4) {
-            val slot = poolIndex
-            poolIndex = (poolIndex + 1) and 1
-            var reusable = bitmapPool[slot]
-            if (reusable == null || reusable.isRecycled || reusable.width != width || reusable.height != height) {
-                reusable = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                bitmapPool[slot] = reusable
+        active.process(inputImage)
+            .addOnSuccessListener(callbackExecutor) { pose ->
+                if (!isClosed.get()) {
+                    dispatchResult(pose, uprightWidth, uprightHeight)
+                }
             }
-            val buffer = plane.buffer
-            buffer.rewind()
-            reusable.copyPixelsFromBuffer(buffer)
-            return reusable
-        }
-
-        return imageProxy.toBitmap()
+            .addOnFailureListener(callbackExecutor) { error ->
+                if (!isClosed.get()) {
+                    onError("Erro no detector ML Kit: ${error.message}")
+                }
+            }
+            .addOnCompleteListener {
+                // Close only after ML Kit finishes reading the YUV planes; CameraX
+                // STRATEGY_KEEP_ONLY_LATEST automatically drops stale frames in the meantime.
+                imageProxy.close()
+            }
     }
 
     fun close() {
         isClosed.set(true)
-        isInferring.set(false)
         closeInternal()
     }
 
     private fun closeInternal() {
-        val old = landmarkerRef.getAndSet(null)
+        val old = detectorRef.getAndSet(null)
         runCatching { old?.close() }
-        for (i in bitmapPool.indices) {
-            bitmapPool[i] = null
-        }
     }
 
-    private fun createLandmarker(assetName: String, delegate: Delegate): PoseLandmarker {
-        val baseOptions = BaseOptions.builder()
-            .setModelAssetPath(assetName)
-            .setDelegate(delegate)
-            .build()
-
-        val options = PoseLandmarker.PoseLandmarkerOptions.builder()
-            .setBaseOptions(baseOptions)
-            .setRunningMode(RunningMode.LIVE_STREAM)
-            .setNumPoses(1)
-            .setMinPoseDetectionConfidence(0.45f)
-            .setMinPosePresenceConfidence(0.45f)
-            .setMinTrackingConfidence(0.35f)
-            .setResultListener { result, input ->
-                isInferring.set(false)
-                if (!isClosed.get()) {
-                    dispatchResult(result, input.width, input.height)
-                }
-            }
-            .setErrorListener { error ->
-                isInferring.set(false)
-                if (!isClosed.get()) {
-                    onError(error.message ?: "Erro inesperado no detector de pose.")
-                }
-            }
-            .build()
-
-        return PoseLandmarker.createFromOptions(context, options)
-    }
-
-    private fun dispatchResult(result: PoseLandmarkerResult, width: Int, height: Int) {
+    private fun dispatchResult(pose: Pose, width: Int, height: Int) {
         val now = SystemClock.uptimeMillis()
+        val timestampMs = lastTimestampMs.updateAndGet { prev ->
+            if (now > prev) now else prev + 1L
+        }
+
         fpsFrameCount += 1
         val elapsed = now - fpsWindowStartMs
         if (elapsed >= 600L) {
@@ -242,21 +174,48 @@ class PoseLandmarkerHelper(
             fpsWindowStartMs = now
         }
 
-        val imageLandmarks = result.landmarks().firstOrNull()?.map { lm ->
-            PosePoint(
-                x = lm.x(),
-                y = lm.y(),
-                z = lm.z(),
-                visibility = lm.visibility().orElse(1f),
+        val allLandmarks = pose.allPoseLandmarks
+        if (allLandmarks.isEmpty()) {
+            onResult(
+                PoseFrameResult(
+                    landmarks = null,
+                    worldLandmarks = null,
+                    imageWidth = width,
+                    imageHeight = height,
+                    timestampMs = timestampMs,
+                    fps = currentFps,
+                    delegateLabel = activeDelegateLabel,
+                ),
             )
+            return
         }
 
-        val worldLandmarks = result.worldLandmarks().firstOrNull()?.map { lm ->
-            PosePoint(
-                x = lm.x(),
-                y = lm.y(),
-                z = lm.z(),
-                visibility = lm.visibility().orElse(1f),
+        val safeW = width.coerceAtLeast(1).toFloat()
+        val safeH = height.coerceAtLeast(1).toFloat()
+        val invW = 1f / safeW
+        val invH = 1f / safeH
+        // Isotropic scale preserves true 3D aspect ratio (ML Kit z shares the same pixel scale as x).
+        val invIso = 1f / maxOf(safeW, safeH)
+
+        val imageLandmarks = MutableList(33) { PosePoint(0f, 0f, 0f, 0f) }
+        val worldLandmarks = MutableList(33) { PosePoint(0f, 0f, 0f, 0f) }
+
+        for (lm in allLandmarks) {
+            val idx = lm.landmarkType
+            if (idx !in 0 until 33) continue
+            val pos = lm.position3D
+            val vis = lm.inFrameLikelihood
+            imageLandmarks[idx] = PosePoint(
+                x = pos.x * invW,
+                y = pos.y * invH,
+                z = pos.z * invW,
+                visibility = vis,
+            )
+            worldLandmarks[idx] = PosePoint(
+                x = pos.x * invIso,
+                y = pos.y * invIso,
+                z = pos.z * invIso,
+                visibility = vis,
             )
         }
 
@@ -266,14 +225,10 @@ class PoseLandmarkerHelper(
                 worldLandmarks = worldLandmarks,
                 imageWidth = width,
                 imageHeight = height,
-                timestampMs = result.timestampMs(),
+                timestampMs = timestampMs,
                 fps = currentFps,
                 delegateLabel = activeDelegateLabel,
             ),
         )
-    }
-
-    companion object {
-        private const val INFERENCE_WATCHDOG_MS = 450L
     }
 }

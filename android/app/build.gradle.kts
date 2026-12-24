@@ -12,8 +12,8 @@ android {
         applicationId = "com.boxkinect.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 4
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -48,7 +48,7 @@ android {
     }
 
     androidResources {
-        noCompress += listOf("task", "tflite")
+        noCompress += listOf("tflite", "binarypb", "bin")
     }
 
     packaging {
@@ -73,13 +73,15 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
 
-    val cameraXVersion = "1.4.0"
+    val cameraXVersion = "1.4.1"
     implementation("androidx.camera:camera-core:$cameraXVersion")
     implementation("androidx.camera:camera-camera2:$cameraXVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraXVersion")
     implementation("androidx.camera:camera-view:$cameraXVersion")
 
-    implementation("com.google.mediapipe:tasks-vision:0.10.29")
+    // Google ML Kit Pose Detection (FP16 + direct YUV_420_888 + automatic GPU/NNAPI/CPU acceleration)
+    implementation("com.google.mlkit:pose-detection:18.0.0-beta5")
+    implementation("com.google.mlkit:pose-detection-accurate:18.0.0-beta5")
 
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")

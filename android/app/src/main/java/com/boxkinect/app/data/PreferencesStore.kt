@@ -30,7 +30,7 @@ class PreferencesStore(context: Context) {
     var computeDelegate: ComputeDelegate
         get() = prefs.getString(KEY_DELEGATE, null)
             ?.let { runCatching { ComputeDelegate.valueOf(it) }.getOrNull() }
-            ?: ComputeDelegate.CPU
+            ?: ComputeDelegate.AUTO
         set(value) = prefs.edit().putString(KEY_DELEGATE, value.name).apply()
 
     var soundEnabled: Boolean

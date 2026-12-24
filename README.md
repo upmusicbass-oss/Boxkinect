@@ -32,10 +32,10 @@ Para a câmera reconhecer melhor os golpes, posicione-a na altura do peito, ilum
 
 ## App Android Nativo (`android/`)
 
-O repositório também inclui um aplicativo Android nativo em **Kotlin + Jetpack Compose + CameraX + MediaPipe Pose Landmarker** dentro da pasta `android/`:
+O repositório também inclui um aplicativo Android nativo em **Kotlin + Jetpack Compose + CameraX + Google ML Kit Pose Detection** dentro da pasta `android/`:
 
-- Roda **100% offline e local** com aceleração nativa **GPU** (e fallback automático para **CPU**).
-- Inclui dois modelos de pose selecionáveis no app: **Preciso (`pose_landmarker_full.task`)** e **Rápido (`pose_landmarker_lite.task`)**.
+- Roda **100% offline e local** com entrada direta `YUV_420_888` (zero cópia de `Bitmap`) e aceleração automática **GPU / NNAPI / CPU** do ML Kit.
+- Inclui dois modelos FP16 selecionáveis no app: **Rápido (Base)** e **Preciso (Accurate)**.
 - Mesmo algoritmo de detecção com filtro One-Euro, escala 2D/3D, seletor de **Base**, **Sensibilidade**, troca de câmera (frontal/traseira), FPS ao vivo, tela sempre acesa durante o treino e som sintetizado nativo via `AudioTrack`.
 
 ### Compilar e testar o Android

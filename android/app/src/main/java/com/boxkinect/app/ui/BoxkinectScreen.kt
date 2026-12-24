@@ -242,7 +242,6 @@ fun BoxkinectScreen(
 
     val landmarkerHelper = remember {
         PoseLandmarkerHelper(
-            context = context,
             onResult = { frame: PoseFrameResult ->
                 if (!activeTrainingRef.value) return@PoseLandmarkerHelper
 
@@ -426,21 +425,18 @@ fun BoxkinectScreen(
                 .build()
                 .also { it.surfaceProvider = previewView.surfaceProvider }
 
-            // 320x240 is 4x fewer pixels than 640x480 while exceeding MediaPipe's 256x256 input size.
+            // 480x360 native YUV_420_888 goes straight into ML Kit with zero RGBA conversion or Bitmap copy.
             val resolutionSelector = ResolutionSelector.Builder()
                 .setResolutionStrategy(
                     ResolutionStrategy(
-                        Size(320, 240),
+                        Size(480, 360),
                         ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
                     ),
                 )
                 .build()
 
-            // Native C++ NEON rotation inside CameraX eliminates Java/Skia bitmap rotation per frame.
             val analysis = ImageAnalysis.Builder()
                 .setResolutionSelector(resolutionSelector)
-                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-                .setOutputImageRotationEnabled(true)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
 
@@ -454,7 +450,7 @@ fun BoxkinectScreen(
             isCameraLive = true
             isStartingCamera = false
             if (!isModelReady) {
-                statusMessage = "Câmera ativa! Carregando detector ${modelVariant.labelPt}…"
+                statusMessage = "Câmera ativa! Carregando ML Kit (${modelVariant.labelPt})…"
             }
         } catch (error: Throwable) {
             cameraProvider.unbindAll()
@@ -466,7 +462,7 @@ fun BoxkinectScreen(
         }
     }
 
-    // Step 2: Load MediaPipe Pose Landmarker independently so model setup never blocks the camera preview.
+    // Step 2: Initialize ML Kit Pose Detector independently (non-blocking).
     LaunchedEffect(isTraining, hasCameraPermission, modelVariant, computeDelegate) {
         if (!isTraining || !hasCameraPermission) {
             withContext(Dispatchers.IO) { landmarkerHelper.close() }
@@ -479,27 +475,15 @@ fun BoxkinectScreen(
         isModelReady = false
         clearOverlayBuffers()
         synchronized(detector) { detector.reset() }
-        statusMessage = "Carregando modelo ${modelVariant.labelPt} (${computeDelegate.badge})…"
+        statusMessage = "Inicializando ML Kit (${modelVariant.labelPt} · ${computeDelegate.badge})…"
 
         val setupOutcome = withContext(Dispatchers.IO) {
-            if (computeDelegate == ComputeDelegate.GPU) {
-                // Guard GPU initialization against driver hangs on some Android GPUs.
-                val gpuOrTimeout = withTimeoutOrNull(8_000L) {
-                    runCatching { landmarkerHelper.setup(modelVariant, ComputeDelegate.GPU) }
-                }
-                if (gpuOrTimeout != null && gpuOrTimeout.isSuccess) {
-                    gpuOrTimeout
-                } else {
-                    runCatching { landmarkerHelper.setup(modelVariant, ComputeDelegate.CPU) }
-                }
-            } else {
-                runCatching { landmarkerHelper.setup(modelVariant, ComputeDelegate.CPU) }
-            }
+            runCatching { landmarkerHelper.setup(modelVariant, computeDelegate) }
         }
 
         isLoadingModel = false
         if (setupOutcome.isSuccess) {
-            activeDelegateLabel = setupOutcome.getOrDefault("CPU")
+            activeDelegateLabel = setupOutcome.getOrDefault(computeDelegate.badge)
             isModelReady = true
             isErrorStatus = false
             statusMessage = "Câmera na altura do peito e luz pela frente. Mantenha rosto e punhos no quadro."
@@ -507,7 +491,7 @@ fun BoxkinectScreen(
             isModelReady = false
             isErrorStatus = true
             statusMessage = setupOutcome.exceptionOrNull()?.message
-                ?: "Não foi possível carregar o modelo de pose."
+                ?: "Não foi possível inicializar o detector ML Kit."
         }
     }
 
