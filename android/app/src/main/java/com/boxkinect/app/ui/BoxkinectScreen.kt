@@ -1,6 +1,7 @@
 package com.boxkinect.app.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.SystemClock
 import android.util.Size
@@ -13,7 +14,6 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -53,7 +53,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,17 +78,36 @@ import com.boxkinect.app.detector.PunchType
 import com.boxkinect.app.detector.Sensitivity
 import com.boxkinect.app.detector.Stance
 import com.boxkinect.app.detector.TrackingQuality
+import com.boxkinect.app.vision.ComputeDelegate
 import com.boxkinect.app.vision.ModelVariant
 import com.boxkinect.app.vision.PoseFrameResult
 import com.boxkinect.app.vision.PoseLandmarkerHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.Executors
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.math.hypot
 
 private const val MAX_TRAIL_POINTS = 7
+
+private suspend fun awaitCameraProvider(context: Context): ProcessCameraProvider =
+    suspendCancellableCoroutine { cont ->
+        val future = ProcessCameraProvider.getInstance(context)
+        future.addListener(
+            {
+                try {
+                    cont.resume(future.get())
+                } catch (error: Throwable) {
+                    cont.resumeWithException(error)
+                }
+            },
+            ContextCompat.getMainExecutor(context),
+        )
+    }
 
 @Composable
 fun BoxkinectScreen(
@@ -97,15 +115,24 @@ fun BoxkinectScreen(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val scope = rememberCoroutineScope()
 
     val prefs = remember { PreferencesStore(context) }
     val soundPlayer = remember { PunchSoundPlayer() }
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
+    val mainExecutor = remember { ContextCompat.getMainExecutor(context) }
+
+    // Keep a single attached PreviewView so CameraX never binds to a stale/null surface.
+    val previewView = remember(context) {
+        PreviewView(context).apply {
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        }
+    }
 
     var stance by remember { mutableStateOf(prefs.stance) }
     var sensitivity by remember { mutableStateOf(prefs.sensitivity) }
     var modelVariant by remember { mutableStateOf(prefs.modelVariant) }
+    var computeDelegate by remember { mutableStateOf(prefs.computeDelegate) }
     var soundEnabled by remember { mutableStateOf(prefs.soundEnabled) }
     var useFrontCamera by remember { mutableStateOf(prefs.useFrontCamera) }
 
@@ -118,8 +145,10 @@ fun BoxkinectScreen(
         )
     }
     var isTraining by remember { mutableStateOf(false) }
+    var isCameraLive by remember { mutableStateOf(false) }
     var isModelReady by remember { mutableStateOf(false) }
-    var isStarting by remember { mutableStateOf(false) }
+    var isStartingCamera by remember { mutableStateOf(false) }
+    var isLoadingModel by remember { mutableStateOf(false) }
     var statusMessage by remember {
         mutableStateOf("Pronto quando você estiver. Processamento 100% local no aparelho.")
     }
@@ -136,20 +165,19 @@ fun BoxkinectScreen(
     var displayedSessionSec by remember { mutableLongStateOf(0L) }
 
     var liveFps by remember { mutableIntStateOf(0) }
-    var delegateLabel by remember { mutableStateOf("GPU") }
+    var activeDelegateLabel by remember { mutableStateOf(computeDelegate.badge) }
     var overlaySnapshot by remember { mutableStateOf<OverlaySnapshot?>(null) }
-    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
 
-    // Adaptive smoothed overlay state kept outside Compose state to avoid GC churn.
     val smoothedLandmarks = remember { HashMap<Int, PosePoint>() }
     val leftTrail = remember { ArrayDeque<Offset>() }
     val rightTrail = remember { ArrayDeque<Offset>() }
-    val mainExecutor = remember { ContextCompat.getMainExecutor(context) }
 
     val activeStanceRef = remember { mutableStateOf(stance) }
     val activeSoundRef = remember { mutableStateOf(soundEnabled) }
+    val activeTrainingRef = remember { mutableStateOf(isTraining) }
     activeStanceRef.value = stance
     activeSoundRef.value = soundEnabled
+    activeTrainingRef.value = isTraining
 
     fun clearOverlayBuffers() {
         smoothedLandmarks.clear()
@@ -204,7 +232,7 @@ fun BoxkinectScreen(
             context = context,
             onResult = { frame: PoseFrameResult ->
                 mainExecutor.execute {
-                    if (!isTraining) return@execute
+                    if (!activeTrainingRef.value) return@execute
                     val punches = synchronized(detector) {
                         detector.update(
                             landmarks = frame.landmarks,
@@ -229,7 +257,7 @@ fun BoxkinectScreen(
                     }
 
                     liveFps = frame.fps
-                    delegateLabel = frame.delegateLabel
+                    activeDelegateLabel = frame.delegateLabel
 
                     val smoothed = smoothLandmarksForOverlay(frame.landmarks)
                     if (smoothed == null && detState.trackingQuality == TrackingQuality.LOST) {
@@ -271,12 +299,10 @@ fun BoxkinectScreen(
         }
     }
 
-    // Keep screen awake while training.
     LaunchedEffect(isTraining) {
         onKeepScreenOnChanged(isTraining)
     }
 
-    // Auto-hide punch flash banner after 1 second.
     LaunchedEffect(lastPunchTriggerId) {
         if (lastPunchTriggerId > 0) {
             delay(1050L)
@@ -284,7 +310,6 @@ fun BoxkinectScreen(
         }
     }
 
-    // Session clock ticks smoothly only after model is loaded and training is active.
     LaunchedEffect(isTraining, isModelReady) {
         if (isTraining && isModelReady) {
             if (sessionStartedAtMs == 0L) {
@@ -302,49 +327,55 @@ fun BoxkinectScreen(
         }
     }
 
-    // Initialize/re-initialize MediaPipe & bind CameraX whenever training state, camera facing, or model changes.
-    LaunchedEffect(isTraining, hasCameraPermission, useFrontCamera, modelVariant, previewViewRef) {
-        val cameraProvider = withContext(Dispatchers.IO) {
-            ProcessCameraProvider.getInstance(context).get()
+    // Step 1: Bind CameraX preview immediately so the camera opens in < 0.5s without waiting for AI load.
+    LaunchedEffect(isTraining, hasCameraPermission, useFrontCamera) {
+        val cameraProvider = try {
+            awaitCameraProvider(context)
+        } catch (error: Throwable) {
+            isCameraLive = false
+            isStartingCamera = false
+            if (isTraining) {
+                isTraining = false
+                isErrorStatus = true
+                statusMessage = "Não foi possível inicializar a câmera: ${error.message}"
+            }
+            return@LaunchedEffect
         }
 
         if (!isTraining || !hasCameraPermission) {
             cameraProvider.unbindAll()
-            withContext(Dispatchers.IO) { landmarkerHelper.close() }
-            isModelReady = false
-            isStarting = false
+            isCameraLive = false
+            isStartingCamera = false
             liveFps = 0
             clearOverlayBuffers()
             synchronized(detector) { detector.reset() }
             return@LaunchedEffect
         }
 
-        val previewView = previewViewRef ?: return@LaunchedEffect
-
-        isStarting = true
-        isModelReady = false
+        isStartingCamera = true
         isErrorStatus = false
-        statusMessage = "Carregando modelo ${modelVariant.labelPt}…"
-        clearOverlayBuffers()
-        synchronized(detector) { detector.reset() }
-
-        val setupResult = withContext(Dispatchers.IO) {
-            runCatching { landmarkerHelper.setup(modelVariant) }
-        }
-        if (setupResult.isFailure) {
-            isStarting = false
-            isTraining = false
-            isErrorStatus = true
-            statusMessage = setupResult.exceptionOrNull()?.message ?: "Não foi possível carregar o detector."
-            return@LaunchedEffect
-        }
-        delegateLabel = setupResult.getOrDefault("GPU")
+        statusMessage = "Abrindo câmera…"
 
         try {
-            val selector = if (useFrontCamera) {
+            val preferred = if (useFrontCamera) {
                 CameraSelector.DEFAULT_FRONT_CAMERA
             } else {
                 CameraSelector.DEFAULT_BACK_CAMERA
+            }
+            val fallback = if (useFrontCamera) {
+                CameraSelector.DEFAULT_BACK_CAMERA
+            } else {
+                CameraSelector.DEFAULT_FRONT_CAMERA
+            }
+
+            val selector = when {
+                cameraProvider.hasCamera(preferred) -> preferred
+                cameraProvider.hasCamera(fallback) -> {
+                    useFrontCamera = !useFrontCamera
+                    prefs.useFrontCamera = useFrontCamera
+                    fallback
+                }
+                else -> throw IllegalStateException("Nenhuma câmera encontrada neste aparelho.")
             }
 
             val preview = Preview.Builder().build().also {
@@ -373,22 +404,73 @@ fun BoxkinectScreen(
             cameraProvider.unbindAll()
             cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
 
-            isModelReady = true
-            isStarting = false
-            statusMessage = "Câmera na altura do peito e luz pela frente. Mantenha rosto e punhos no quadro."
+            isCameraLive = true
+            isStartingCamera = false
+            if (!isModelReady) {
+                statusMessage = "Câmera ativa! Carregando detector ${modelVariant.labelPt}…"
+            }
         } catch (error: Throwable) {
             cameraProvider.unbindAll()
-            withContext(Dispatchers.IO) { landmarkerHelper.close() }
-            isStarting = false
+            isCameraLive = false
+            isStartingCamera = false
             isTraining = false
             isErrorStatus = true
             statusMessage = "Não foi possível abrir a câmera: ${error.message}"
         }
     }
 
+    // Step 2: Load MediaPipe Pose Landmarker independently so model setup never blocks the camera preview.
+    LaunchedEffect(isTraining, hasCameraPermission, modelVariant, computeDelegate) {
+        if (!isTraining || !hasCameraPermission) {
+            withContext(Dispatchers.IO) { landmarkerHelper.close() }
+            isModelReady = false
+            isLoadingModel = false
+            return@LaunchedEffect
+        }
+
+        isLoadingModel = true
+        isModelReady = false
+        clearOverlayBuffers()
+        synchronized(detector) { detector.reset() }
+        statusMessage = "Carregando modelo ${modelVariant.labelPt} (${computeDelegate.badge})…"
+
+        val setupOutcome = withContext(Dispatchers.IO) {
+            if (computeDelegate == ComputeDelegate.GPU) {
+                // Guard GPU initialization against driver hangs on some Android GPUs.
+                val gpuOrTimeout = withTimeoutOrNull(8_000L) {
+                    runCatching { landmarkerHelper.setup(modelVariant, ComputeDelegate.GPU) }
+                }
+                if (gpuOrTimeout != null && gpuOrTimeout.isSuccess) {
+                    gpuOrTimeout
+                } else {
+                    runCatching { landmarkerHelper.setup(modelVariant, ComputeDelegate.CPU) }
+                }
+            } else {
+                runCatching { landmarkerHelper.setup(modelVariant, ComputeDelegate.CPU) }
+            }
+        }
+
+        isLoadingModel = false
+        if (setupOutcome.isSuccess) {
+            activeDelegateLabel = setupOutcome.getOrDefault("CPU")
+            isModelReady = true
+            isErrorStatus = false
+            statusMessage = "Câmera na altura do peito e luz pela frente. Mantenha rosto e punhos no quadro."
+        } else {
+            isModelReady = false
+            isErrorStatus = true
+            statusMessage = setupOutcome.exceptionOrNull()?.message
+                ?: "Não foi possível carregar o modelo de pose."
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             onKeepScreenOnChanged(false)
+            runCatching {
+                val future = ProcessCameraProvider.getInstance(context)
+                if (future.isDone) future.get().unbindAll()
+            }
             landmarkerHelper.close()
             soundPlayer.release()
             cameraExecutor.shutdown()
@@ -493,18 +575,13 @@ fun BoxkinectScreen(
                             ),
                         ),
                 ) {
-                    if (isTraining && hasCameraPermission) {
-                        AndroidView(
-                            factory = { ctx ->
-                                PreviewView(ctx).apply {
-                                    scaleType = PreviewView.ScaleType.FILL_CENTER
-                                    implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                                }.also { previewViewRef = it }
-                            },
-                            update = { view -> previewViewRef = view },
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                    // Always keep PreviewView mounted in composition so surfaceProvider is immediately valid.
+                    AndroidView(
+                        factory = { previewView },
+                        modifier = Modifier.fillMaxSize(),
+                    )
 
+                    if (isCameraLive) {
                         PoseOverlayCanvas(
                             snapshot = overlaySnapshot,
                             mirrorHorizontally = useFrontCamera,
@@ -514,6 +591,11 @@ fun BoxkinectScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
+                                .background(
+                                    Brush.radialGradient(
+                                        colors = listOf(Color(0xFF272A28), Color(0xFF121417)),
+                                    ),
+                                )
                                 .padding(24.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center,
@@ -529,7 +611,7 @@ fun BoxkinectScreen(
                             }
                             Spacer(modifier = Modifier.height(12.dp))
                             Text(
-                                text = "Seu espaço de treino",
+                                text = if (isStartingCamera) "Abrindo câmera…" else "Seu espaço de treino",
                                 color = BoxkinectColors.TextPrimary,
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 16.sp,
@@ -554,12 +636,13 @@ fun BoxkinectScreen(
                     ) {
                         StatusBadge(
                             text = when {
-                                isStarting -> "CARREGANDO"
-                                isTraining && liveFps > 0 -> "$liveFps FPS · $delegateLabel"
-                                isTraining -> "CÂMERA ATIVA"
+                                isStartingCamera -> "ABRINDO CÂMERA"
+                                isCameraLive && isLoadingModel -> "CARREGANDO IA…"
+                                isCameraLive && liveFps > 0 -> "$liveFps FPS · $activeDelegateLabel"
+                                isCameraLive -> "CÂMERA ATIVA"
                                 else -> "DESLIGADA"
                             },
-                            dotColor = if (isTraining) BoxkinectColors.Accent else Color(0xFF777777),
+                            dotColor = if (isCameraLive) BoxkinectColors.Accent else Color(0xFF777777),
                             borderColor = Color.White.copy(alpha = 0.14f),
                             bgColor = BoxkinectColors.BadgeBg,
                         )
@@ -573,7 +656,7 @@ fun BoxkinectScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (isTraining && isModelReady) {
+                        if (isCameraLive && isModelReady) {
                             val detState = overlaySnapshot?.detectorState
                             val hasPose = overlaySnapshot?.landmarks != null
                             val quality = detState?.trackingQuality ?: TrackingQuality.LOST
@@ -687,7 +770,7 @@ fun BoxkinectScreen(
                                 permissionLauncher.launch(Manifest.permission.CAMERA)
                             }
                         },
-                        enabled = !isTraining && !isStarting,
+                        enabled = !isTraining,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = BoxkinectColors.Accent,
                             contentColor = BoxkinectColors.AccentDarkText,
@@ -698,7 +781,11 @@ fun BoxkinectScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                     ) {
                         Text(
-                            text = if (isStarting) "Carregando…" else "▶ Iniciar treino",
+                            text = when {
+                                isStartingCamera -> "Abrindo…"
+                                isTraining -> "Em treino"
+                                else -> "▶ Iniciar treino"
+                            },
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp,
                         )
@@ -710,7 +797,7 @@ fun BoxkinectScreen(
                             statusMessage = "Treino pausado. Sua contagem e tempo foram mantidos."
                             isErrorStatus = false
                         },
-                        enabled = isTraining || isStarting,
+                        enabled = isTraining,
                         shape = RoundedCornerShape(8.dp),
                         border = BorderStroke(1.dp, Color(0xFF393A40)),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
@@ -822,7 +909,7 @@ fun BoxkinectScreen(
             }
         }
 
-        // Settings panel: Stance, Sensitivity, Model
+        // Settings panel: Stance, Sensitivity, Model, Delegate
         Surface(
             shape = RoundedCornerShape(14.dp),
             color = BoxkinectColors.Surface,
@@ -873,6 +960,19 @@ fun BoxkinectScreen(
                         if (modelVariant != next) {
                             modelVariant = next
                             prefs.modelVariant = next
+                        }
+                    },
+                )
+
+                SelectorGroup(
+                    title = "ACELERAÇÃO",
+                    options = ComputeDelegate.entries,
+                    selected = computeDelegate,
+                    label = { it.labelPt },
+                    onSelect = { next ->
+                        if (computeDelegate != next) {
+                            computeDelegate = next
+                            prefs.computeDelegate = next
                         }
                     },
                 )

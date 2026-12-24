@@ -14,13 +14,22 @@ import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
 import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarkerResult
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 enum class ModelVariant(
     val labelPt: String,
     val assetFileName: String,
 ) {
-    FULL("Preciso", "pose_landmarker_full.task"),
     LITE("Rápido", "pose_landmarker_lite.task"),
+    FULL("Preciso", "pose_landmarker_full.task"),
+}
+
+enum class ComputeDelegate(
+    val labelPt: String,
+    val badge: String,
+) {
+    CPU("CPU · estável", "CPU"),
+    GPU("GPU · experimental", "GPU"),
 }
 
 data class PoseFrameResult(
@@ -38,57 +47,65 @@ class PoseLandmarkerHelper(
     private val onResult: (PoseFrameResult) -> Unit,
     private val onError: (String) -> Unit,
 ) {
-    @Volatile
-    private var landmarker: PoseLandmarker? = null
-
-    @Volatile
-    private var activeDelegate: Delegate = Delegate.GPU
-
-    @Volatile
-    private var currentModel: ModelVariant = ModelVariant.FULL
-
+    private val landmarkerRef = AtomicReference<PoseLandmarker?>(null)
     private val isClosed = AtomicBoolean(false)
     private val lastTimestampMs = AtomicLong(0L)
+
+    @Volatile
+    private var activeDelegateLabel: String = "CPU"
+
     private var fpsWindowStartMs: Long = 0L
     private var fpsFrameCount: Int = 0
 
     @Volatile
     private var currentFps: Int = 0
 
-    @Synchronized
-    fun setup(modelVariant: ModelVariant): String {
+    fun setup(
+        modelVariant: ModelVariant,
+        preferredDelegate: ComputeDelegate = ComputeDelegate.CPU,
+    ): String {
         closeInternal()
         isClosed.set(false)
-        currentModel = modelVariant
         fpsWindowStartMs = SystemClock.uptimeMillis()
         fpsFrameCount = 0
         currentFps = 0
 
-        val gpuAttempt = runCatching {
-            createLandmarker(modelVariant.assetFileName, Delegate.GPU)
-        }
-        if (gpuAttempt.isSuccess) {
-            landmarker = gpuAttempt.getOrNull()
-            activeDelegate = Delegate.GPU
-            return "GPU"
+        if (preferredDelegate == ComputeDelegate.GPU) {
+            val gpuAttempt = runCatching {
+                createLandmarker(modelVariant.assetFileName, Delegate.GPU)
+            }
+            if (gpuAttempt.isSuccess) {
+                val created = gpuAttempt.getOrNull()
+                if (isClosed.get()) {
+                    runCatching { created?.close() }
+                    return "GPU"
+                }
+                landmarkerRef.set(created)
+                activeDelegateLabel = "GPU"
+                return "GPU"
+            }
         }
 
         val cpuAttempt = runCatching {
             createLandmarker(modelVariant.assetFileName, Delegate.CPU)
         }
         if (cpuAttempt.isSuccess) {
-            landmarker = cpuAttempt.getOrNull()
-            activeDelegate = Delegate.CPU
+            val created = cpuAttempt.getOrNull()
+            if (isClosed.get()) {
+                runCatching { created?.close() }
+                return "CPU"
+            }
+            landmarkerRef.set(created)
+            activeDelegateLabel = "CPU"
             return "CPU"
         }
 
-        val gpuMsg = gpuAttempt.exceptionOrNull()?.message ?: "erro desconhecido"
         val cpuMsg = cpuAttempt.exceptionOrNull()?.message ?: "erro desconhecido"
-        throw IllegalStateException("Falha ao carregar MediaPipe (GPU: $gpuMsg | CPU: $cpuMsg)")
+        throw IllegalStateException("Falha ao carregar MediaPipe (CPU: $cpuMsg)")
     }
 
     fun detectLiveStream(imageProxy: ImageProxy) {
-        val active = landmarker
+        val active = landmarkerRef.get()
         if (active == null || isClosed.get()) {
             imageProxy.close()
             return
@@ -127,15 +144,14 @@ class PoseLandmarkerHelper(
         }
     }
 
-    @Synchronized
     fun close() {
         isClosed.set(true)
         closeInternal()
     }
 
     private fun closeInternal() {
-        runCatching { landmarker?.close() }
-        landmarker = null
+        val old = landmarkerRef.getAndSet(null)
+        runCatching { old?.close() }
     }
 
     private fun createLandmarker(assetName: String, delegate: Delegate): PoseLandmarker {
@@ -202,7 +218,7 @@ class PoseLandmarkerHelper(
                 imageHeight = height,
                 timestampMs = result.timestampMs(),
                 fps = currentFps,
-                delegateLabel = if (activeDelegate == Delegate.GPU) "GPU" else "CPU",
+                delegateLabel = activeDelegateLabel,
             ),
         )
     }

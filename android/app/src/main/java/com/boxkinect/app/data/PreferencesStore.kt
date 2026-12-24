@@ -3,6 +3,7 @@ package com.boxkinect.app.data
 import android.content.Context
 import com.boxkinect.app.detector.Sensitivity
 import com.boxkinect.app.detector.Stance
+import com.boxkinect.app.vision.ComputeDelegate
 import com.boxkinect.app.vision.ModelVariant
 
 class PreferencesStore(context: Context) {
@@ -23,8 +24,14 @@ class PreferencesStore(context: Context) {
     var modelVariant: ModelVariant
         get() = prefs.getString(KEY_MODEL, null)
             ?.let { runCatching { ModelVariant.valueOf(it) }.getOrNull() }
-            ?: ModelVariant.FULL
+            ?: ModelVariant.LITE
         set(value) = prefs.edit().putString(KEY_MODEL, value.name).apply()
+
+    var computeDelegate: ComputeDelegate
+        get() = prefs.getString(KEY_DELEGATE, null)
+            ?.let { runCatching { ComputeDelegate.valueOf(it) }.getOrNull() }
+            ?: ComputeDelegate.CPU
+        set(value) = prefs.edit().putString(KEY_DELEGATE, value.name).apply()
 
     var soundEnabled: Boolean
         get() = prefs.getBoolean(KEY_SOUND, true)
@@ -38,6 +45,7 @@ class PreferencesStore(context: Context) {
         private const val KEY_STANCE = "stance"
         private const val KEY_SENSITIVITY = "sensitivity"
         private const val KEY_MODEL = "model_variant"
+        private const val KEY_DELEGATE = "compute_delegate"
         private const val KEY_SOUND = "sound_enabled"
         private const val KEY_FRONT_CAMERA = "front_camera"
     }
