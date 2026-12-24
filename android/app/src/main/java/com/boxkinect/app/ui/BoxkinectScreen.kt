@@ -3,16 +3,21 @@ package com.boxkinect.app.ui
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
 import android.os.SystemClock
 import android.util.Range
-import android.util.Size
+import android.view.Surface
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
-import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.fadeIn
@@ -69,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.boxkinect.app.audio.PunchSoundPlayer
 import com.boxkinect.app.data.PreferencesStore
@@ -87,11 +93,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 private const val MAX_TRAIL_POINTS = 7
 
@@ -110,6 +116,48 @@ private suspend fun awaitCameraProvider(context: Context): ProcessCameraProvider
         )
     }
 
+/**
+ * Selects a hardware-supported variable Auto-Exposure FPS range (such as [15, 30] or [12, 30])
+ * so the front camera hits 30 FPS in good lighting without under-exposing (turning dark) indoors.
+ * Never picks a locked [30, 30] / [30, 60] range that starves front-camera exposure time.
+ */
+@OptIn(ExperimentalCamera2Interop::class)
+private fun pickIndoorSafeAeFpsRange(
+    provider: ProcessCameraProvider,
+    selector: CameraSelector,
+): Range<Int>? = runCatching {
+    val info = selector.filter(provider.availableCameraInfos).firstOrNull() ?: return@runCatching null
+    val ranges = Camera2CameraInfo.from(info)
+        .getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        ?: return@runCatching null
+
+    // Prefer variable ranges peaking at >= 30 FPS with a flexible lower floor (<= 20 FPS) for indoor brightness.
+    ranges
+        .filter { it.upper >= 30 && it.lower in 10..20 }
+        .maxWithOrNull(compareBy<Range<Int>> { minOf(it.upper, 30) }.thenBy { it.lower })
+        ?: ranges
+            .filter { it.upper >= 24 && it.lower < it.upper }
+            .maxByOrNull { it.upper }
+}.getOrNull()
+
+private fun applyExposureBoost(camera: Camera?, boostEnabled: Boolean) {
+    val activeCamera = camera ?: return
+    val exposureState = activeCamera.cameraInfo.exposureState
+    if (!exposureState.isExposureCompensationSupported) return
+    val targetIndex = if (!boostEnabled) {
+        0
+    } else {
+        val stepEv = exposureState.exposureCompensationStep.toFloat().takeIf { it > 0f } ?: 0.5f
+        val desiredIndex = (1.0f / stepEv).roundToInt().coerceAtLeast(1)
+        desiredIndex.coerceIn(
+            exposureState.exposureCompensationRange.lower,
+            exposureState.exposureCompensationRange.upper,
+        )
+    }
+    runCatching { activeCamera.cameraControl.setExposureCompensationIndex(targetIndex) }
+}
+
+@OptIn(ExperimentalCamera2Interop::class)
 @Composable
 fun BoxkinectScreen(
     onKeepScreenOnChanged: (Boolean) -> Unit,
@@ -122,11 +170,11 @@ fun BoxkinectScreen(
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
     val mainExecutor = remember { ContextCompat.getMainExecutor(context) }
 
-    // Keep a single attached PreviewView so CameraX never binds to a stale/null surface.
+    // Keep a single attached PreviewView in COMPATIBLE (TextureView) mode for reliable front-camera mirroring.
     val previewView = remember(context) {
         PreviewView(context).apply {
-            scaleType = PreviewView.ScaleType.FILL_CENTER
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            scaleType = PreviewView.ScaleType.FILL_CENTER
         }
     }
 
@@ -136,6 +184,9 @@ fun BoxkinectScreen(
     var computeDelegate by remember { mutableStateOf(prefs.computeDelegate) }
     var soundEnabled by remember { mutableStateOf(prefs.soundEnabled) }
     var useFrontCamera by remember { mutableStateOf(prefs.useFrontCamera) }
+    var exposureBoost by remember { mutableStateOf(prefs.exposureBoost) }
+    var boundCamera by remember { mutableStateOf<Camera?>(null) }
+    var isPreviewStreaming by remember { mutableStateOf(false) }
 
     val detector = remember { PunchDetector(initialSensitivity = prefs.sensitivity) }
 
@@ -368,11 +419,28 @@ fun BoxkinectScreen(
         }
     }
 
-    // Step 1: Bind CameraX preview immediately so the camera opens in < 0.5s without waiting for AI load.
+    // Track actual frame streaming from PreviewView so placeholder disappears only when video frames arrive.
+    DisposableEffect(previewView, lifecycleOwner) {
+        val observer = Observer<PreviewView.StreamState> { state ->
+            isPreviewStreaming = state == PreviewView.StreamState.STREAMING
+        }
+        previewView.previewStreamState.observe(lifecycleOwner, observer)
+        onDispose {
+            previewView.previewStreamState.removeObserver(observer)
+        }
+    }
+
+    // Apply live exposure compensation boost (+EV) whenever toggled or when camera rebinds.
+    LaunchedEffect(boundCamera, exposureBoost) {
+        applyExposureBoost(boundCamera, exposureBoost)
+    }
+
+    // Step 1: Bind CameraX preview immediately with indoor-safe Auto-Exposure FPS range.
     LaunchedEffect(isTraining, hasCameraPermission, useFrontCamera) {
         val cameraProvider = try {
             awaitCameraProvider(context)
         } catch (error: Throwable) {
+            boundCamera = null
             isCameraLive = false
             isStartingCamera = false
             if (isTraining) {
@@ -385,6 +453,7 @@ fun BoxkinectScreen(
 
         if (!isTraining || !hasCameraPermission) {
             cameraProvider.unbindAll()
+            boundCamera = null
             isCameraLive = false
             isStartingCamera = false
             liveFps = 0
@@ -395,6 +464,8 @@ fun BoxkinectScreen(
 
         isStartingCamera = true
         isErrorStatus = false
+        clearOverlayBuffers()
+        synchronized(detector) { detector.reset() }
         statusMessage = "Abrindo câmera…"
 
         try {
@@ -419,33 +490,38 @@ fun BoxkinectScreen(
                 else -> throw IllegalStateException("Nenhuma câmera encontrada neste aparelho.")
             }
 
-            // Target 30-60 FPS so auto-exposure prefers faster shutter speeds and higher capture FPS.
-            val preview = Preview.Builder()
-                .setTargetFrameRate(Range(30, 60))
-                .build()
-                .also { it.surfaceProvider = previewView.surfaceProvider }
+            val targetRotation = previewView.display?.rotation ?: Surface.ROTATION_0
+            val safeAeRange = pickIndoorSafeAeFpsRange(cameraProvider, selector)
 
-            // 480x360 native YUV_420_888 goes straight into ML Kit with zero RGBA conversion or Bitmap copy.
-            val resolutionSelector = ResolutionSelector.Builder()
-                .setResolutionStrategy(
-                    ResolutionStrategy(
-                        Size(480, 360),
-                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
-                    ),
-                )
-                .build()
-
-            val analysis = ImageAnalysis.Builder()
-                .setResolutionSelector(resolutionSelector)
+            val previewBuilder = Preview.Builder()
+                .setTargetRotation(targetRotation)
+            val analysisBuilder = ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .build()
+                .setTargetRotation(targetRotation)
 
-            analysis.setAnalyzer(cameraExecutor) { imageProxy ->
-                landmarkerHelper.detectLiveStream(imageProxy)
+            // Apply a hardware-validated variable AE range (e.g. [15, 30]) to BOTH use cases,
+            // preventing front-camera under-exposure (dark image) and Camera2 session mismatches.
+            if (safeAeRange != null) {
+                Camera2Interop.Extender(previewBuilder)
+                    .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, safeAeRange)
+                Camera2Interop.Extender(analysisBuilder)
+                    .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, safeAeRange)
+            }
+
+            val preview = previewBuilder.build().also {
+                it.surfaceProvider = previewView.surfaceProvider
+            }
+
+            val analysis = analysisBuilder.build().also {
+                it.setAnalyzer(cameraExecutor) { imageProxy ->
+                    landmarkerHelper.detectLiveStream(imageProxy)
+                }
             }
 
             cameraProvider.unbindAll()
-            cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+            val camera = cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+            boundCamera = camera
+            applyExposureBoost(camera, exposureBoost)
 
             isCameraLive = true
             isStartingCamera = false
@@ -454,6 +530,7 @@ fun BoxkinectScreen(
             }
         } catch (error: Throwable) {
             cameraProvider.unbindAll()
+            boundCamera = null
             isCameraLive = false
             isStartingCamera = false
             isTraining = false
@@ -612,7 +689,7 @@ fun BoxkinectScreen(
                         modifier = Modifier.fillMaxSize(),
                     )
 
-                    if (isCameraLive) {
+                    if (isCameraLive && isPreviewStreaming) {
                         PoseOverlayCanvas(
                             snapshotProvider = { overlaySnapshotState.value },
                             mirrorHorizontally = useFrontCamera,
@@ -642,7 +719,7 @@ fun BoxkinectScreen(
                             }
                             Spacer(modifier = Modifier.height(12.dp))
                             Text(
-                                text = if (isStartingCamera) "Abrindo câmera…" else "Seu espaço de treino",
+                                text = if (isStartingCamera || isCameraLive) "Abrindo câmera…" else "Seu espaço de treino",
                                 color = BoxkinectColors.TextPrimary,
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 16.sp,
@@ -667,19 +744,19 @@ fun BoxkinectScreen(
                     ) {
                         StatusBadge(
                             text = when {
-                                isStartingCamera -> "ABRINDO CÂMERA"
+                                isStartingCamera || (isCameraLive && !isPreviewStreaming) -> "ABRINDO CÂMERA"
                                 isCameraLive && isLoadingModel -> "CARREGANDO IA…"
                                 isCameraLive && liveFps > 0 -> "$liveFps FPS · $activeDelegateLabel"
                                 isCameraLive -> "CÂMERA ATIVA"
                                 else -> "DESLIGADA"
                             },
-                            dotColor = if (isCameraLive) BoxkinectColors.Accent else Color(0xFF777777),
+                            dotColor = if (isCameraLive && isPreviewStreaming) BoxkinectColors.Accent else Color(0xFF777777),
                             borderColor = Color.White.copy(alpha = 0.14f),
                             bgColor = BoxkinectColors.BadgeBg,
                         )
                     }
 
-                    // Top-right guard badge + camera flip
+                    // Top-right guard badge + brightness boost + camera flip
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
@@ -687,7 +764,7 @@ fun BoxkinectScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (isCameraLive && isModelReady) {
+                        if (isCameraLive && isPreviewStreaming && isModelReady) {
                             StatusBadge(
                                 text = guardBadgeText,
                                 dotColor = when {
@@ -705,6 +782,32 @@ fun BoxkinectScreen(
                                     guardBadgeIsLow -> BoxkinectColors.LowQualityBg
                                     else -> BoxkinectColors.BadgeBg
                                 },
+                            )
+                        }
+
+                        // Indoor brightness boost (+1 EV exposure compensation)
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (exposureBoost) BoxkinectColors.GuardBg else BoxkinectColors.BadgeBg)
+                                .border(
+                                    1.dp,
+                                    if (exposureBoost) BoxkinectColors.Accent.copy(alpha = 0.55f)
+                                    else Color.White.copy(alpha = 0.16f),
+                                    RoundedCornerShape(6.dp),
+                                )
+                                .clickable {
+                                    exposureBoost = !exposureBoost
+                                    prefs.exposureBoost = exposureBoost
+                                }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = if (exposureBoost) "☀ +LUZ" else "☀ LUZ",
+                                color = if (exposureBoost) BoxkinectColors.Accent else BoxkinectColors.TextPrimary,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.8.sp,
                             )
                         }
 

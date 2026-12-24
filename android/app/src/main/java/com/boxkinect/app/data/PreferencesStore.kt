@@ -41,6 +41,10 @@ class PreferencesStore(context: Context) {
         get() = prefs.getBoolean(KEY_FRONT_CAMERA, true)
         set(value) = prefs.edit().putBoolean(KEY_FRONT_CAMERA, value).apply()
 
+    var exposureBoost: Boolean
+        get() = prefs.getBoolean(KEY_EXPOSURE_BOOST, false)
+        set(value) = prefs.edit().putBoolean(KEY_EXPOSURE_BOOST, value).apply()
+
     companion object {
         private const val KEY_STANCE = "stance"
         private const val KEY_SENSITIVITY = "sensitivity"
@@ -48,5 +52,6 @@ class PreferencesStore(context: Context) {
         private const val KEY_DELEGATE = "compute_delegate"
         private const val KEY_SOUND = "sound_enabled"
         private const val KEY_FRONT_CAMERA = "front_camera"
+        private const val KEY_EXPOSURE_BOOST = "exposure_boost"
     }
 }
